@@ -161,6 +161,36 @@ PDF passes validation. Check every matching entry, use paths to the actual final
 files, and preserve existing resource and completion-checkbox behavior. These
 are conditional project integration steps, not a requirement to create an index.
 
+## Cleanup after delivery
+
+Close every successful run by deleting its intermediates. Start after the final
+PDF and portable ZIP pass verification, required project links resolve, in-scope
+Zotero readback passes, and any batch audit passes. Wait for workers to finish.
+Keep the work directory while any of these steps is pending or failed, or when
+the user or project explicitly requests working files.
+
+1. Keep the final bundle, immutable source, delivery receipts, and any batch
+   ledger, scope file, and audit. Keep source provenance needed to identify a
+   chapter excerpt or reproduce a requested range. Confirm the ZIP's verified
+   translation snapshot and that every upload receipt path still points to
+   surviving, hash-matched inputs. Bind receipts to the actual final paths.
+2. Resolve the run's owned work and staging paths. Preview the deletion list
+   against the retained paths, including files packed beside scratch. On Windows,
+   verify the absolute targets and their containment in the named run, reject
+   linked or reparse-point paths, and use the same shell with literal paths for
+   listing and deletion. Preserve anything whose ownership cannot be established.
+3. Delete obsolete revisions, worker packets and outputs, loose translation
+   checkpoints, rendered previews and contact sheets, candidate PDFs, transient
+   excerpts or input copies, build trees, and disposable logs or tool copies.
+   Remove active work pointers or replace them with a terminal record that names
+   the final bundle and receipts. Keep closed-run reports byte-identical even
+   when they refer to images viewed during the run.
+4. Verify the retained hashes and delivery status after deletion. In batch mode,
+   confirm that the [final audit](batch-workflow.md#commands) still passes with
+   the working manifests removed. For a later content repair, create fresh work
+   from the exact source. Reconcile the ZIP's archived translation snapshot with
+   the regenerated units before reusing it.
+
 ## Repair scope
 
 Do not restart the whole workflow after a local defect. A report is reusable only
@@ -187,10 +217,11 @@ not authorize merging independently reviewed rules. Layout output records every
 consumed review and source ID; missing, duplicate or overlapping ownership blocks
 export even if compilation succeeds.
 
-Before freezing a candidate, inspect the compiler's actionable errors/warnings
-and prioritize known risk pages: first/last body pages, long inline formula lists,
-multiline captions, and proof endings followed by new paragraphs. This production
-triage does not replace the independent all-page review.
+Before freezing a candidate, inspect compiler findings and compare risk pages
+with the source. Prioritize first/last body pages, crops at column and tail
+boundaries, formula-led numbered items, proof ends followed by new paragraphs,
+and continuations across full-page floats. Check literal code and mathematical
+glyphs at the affected locations. Follow with independent all-page review.
 
 Use reviewed native `\mdlgwhtsquare` for a hollow proof-end square with this
 unicode-math stack; `\square` is not guaranteed to exist. Preserve the semantics
@@ -201,7 +232,7 @@ caption, a source-hash-bound `visual-layout.json` entry may set
 `layout_needspace_pt` to reserve the measured group height. Inspect the result;
 do not copy another paper's height or reduce font size to conceal clipping.
 
-Keep full logs on disk. The producer's single completion handoff contains PDF
+Keep full logs during production and repair. The producer's single completion handoff contains PDF
 path/hash/page count, strict/quick report paths and status, preview directory,
 and unresolved findings. Freeze both PDF and previews until the reviewer finishes;
 return to production only after the coordinator has integrated the repair set.

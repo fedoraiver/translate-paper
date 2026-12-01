@@ -97,6 +97,22 @@ def _relative_or_absolute(base: Path, path: Path) -> str:
         return str(path.resolve())
 
 
+def _effective_zotero_target(
+    ledger: dict[str, Any], paper: dict[str, Any],
+) -> dict[str, Any]:
+    target = paper.get("zotero_target", ledger.get("zotero_target"))
+    if not isinstance(target, dict) or any(
+        not isinstance(target.get(field), str) or not target[field].strip()
+        for field in ("id", "name")
+    ):
+        scope = (
+            "paper zotero_target" if "zotero_target" in paper
+            else "zotero_target on the paper or batch"
+        )
+        raise BatchWorkflowError(f"{paper['slug']}: {scope} requires an ID and name.")
+    return target
+
+
 def load_ledger(path: Path) -> tuple[dict[str, Any], Path]:
     ledger_path = path.expanduser().resolve()
     payload = _read_json(ledger_path)
@@ -113,16 +129,6 @@ def load_ledger(path: Path) -> tuple[dict[str, Any], Path]:
         raise BatchWorkflowError("source_list.section is required.")
     if not str(source_list.get("path") or "").strip():
         raise BatchWorkflowError("source_list.path is required.")
-    target = payload.get("zotero_target")
-    if payload.get("zotero_enabled", True) is not False and (
-        not isinstance(target, dict)
-        or not str(target.get("id") or "").strip()
-        or not str(target.get("name") or "").strip()
-    ):
-        raise BatchWorkflowError(
-            "A Zotero-enabled batch requires zotero_target.id and "
-            "zotero_target.name."
-        )
     papers = payload.get("papers")
     if not isinstance(papers, list) or not papers:
         raise BatchWorkflowError("batch-run.json requires at least one paper.")
@@ -144,6 +150,8 @@ def load_ledger(path: Path) -> tuple[dict[str, Any], Path]:
             raise BatchWorkflowError(f"{slug}: unsupported stage {stage!r}.")
         if not paper.get("source_pdf") or not paper.get("work_dir"):
             raise BatchWorkflowError(f"{slug}: source_pdf and work_dir are required.")
+        if payload.get("zotero_enabled", True) is not False:
+            _effective_zotero_target(payload, paper)
         orders.add(order)
         slugs.add(slug)
         paper["stage"] = stage
@@ -275,20 +283,28 @@ def _latex_archive_matches(paths: dict[str, Path]) -> bool:
     return True
 
 
-def _requires_source_review_report(work_dir: Path) -> bool:
+def _requires_source_review_report(
+    work_dir: Path, *, source_sha256: str | None = None,
+) -> bool:
     manifest_path = work_dir / "manifest.json"
     if not manifest_path.is_file():
         return False
     manifest = _read_json(manifest_path)
+    if source_sha256 is not None and manifest.get("source_sha256") != source_sha256:
+        return False
     return int(
         (manifest.get("source_review") or {}).get("applied_operations") or 0
     ) > 0
 
 
-def _final_bundle_complete(paths: dict[str, Path]) -> bool:
+def _final_bundle_complete(
+    paths: dict[str, Path], *, source_review_required: bool | None = None,
+) -> bool:
     final_dir = paths["final_dir"]
     required = [final_dir / FINAL_NAMES[key] for key in REQUIRED_ARTIFACTS]
-    if _requires_source_review_report(paths["work_dir"]):
+    if source_review_required is None:
+        source_review_required = _requires_source_review_report(paths["work_dir"])
+    if source_review_required:
         required.append(final_dir / FINAL_NAMES["source_review_report"])
     if not all(path.is_file() for path in required):
         return False
@@ -337,12 +353,16 @@ def refresh_paper(
         paper["stage"] = "queued"
         paper.pop("zotero_parent_key", None)
         paper.pop("zotero_verification", None)
+        paper.pop("source_review_required", None)
         paper["state_error"] = "Source PDF hash changed; downstream state reset."
     paper["source_sha256"] = source_hash
 
     if paper.get("stage") == "skipped_existing":
         paper.pop("state_error", None)
         return paper
+
+    if _requires_source_review_report(paths["work_dir"], source_sha256=source_hash):
+        paper["source_review_required"] = True
 
     derived = "queued"
     if _manifest_prepared(paths["work_dir"], source_hash):
@@ -351,7 +371,9 @@ def refresh_paper(
         derived = "translated"
     if derived == "translated" and _strict_validation_passes(paths):
         derived = "strict_validated"
-    if _final_bundle_complete(paths):
+    if _final_bundle_complete(
+        paths, source_review_required=paper.get("source_review_required") is True,
+    ):
         derived = "packaged"
     if (
         derived == "packaged"
@@ -389,9 +411,9 @@ def refresh_ledger(
 
 
 def _identity_metadata(paper: dict[str, Any], paths: dict[str, Path]) -> dict[str, Any]:
-    metadata_path = paths["metadata"]
-    if metadata_path.is_file():
-        return _read_json(metadata_path)
+    for metadata_path in (paths["metadata"], paths["final_dir"] / FINAL_NAMES["metadata"]):
+        if metadata_path.is_file():
+            return _read_json(metadata_path)
     identity = dict(paper.get("identity") or {})
     metadata: dict[str, Any] = {
         "title": paper["title"],
@@ -415,7 +437,7 @@ def audit_paper_zotero(
 ) -> dict[str, Any]:
     paths = _paper_paths(ledger, ledger_path, paper)
     metadata = _identity_metadata(paper, paths)
-    requested = ledger["zotero_target"]
+    requested = _effective_zotero_target(ledger, paper)
     target = zotero_ingest.resolve_target(requested["id"], requested["name"])
     with zotero_ingest.Client(target["library_type"], target["library_id"]) as client:
         matches = zotero_ingest.local_matches(metadata, client=client)
@@ -531,14 +553,15 @@ def cmd_package(args: argparse.Namespace) -> int:
         )
     final_dir.mkdir(parents=True, exist_ok=True)
     keys = list(REQUIRED_ARTIFACTS)
-    if _requires_source_review_report(paths["work_dir"]):
+    source_review_required = paper.get("source_review_required") is True
+    if source_review_required:
         keys.append("source_review_report")
     for key in keys:
         source = paths[key]
         if not source.is_file():
             raise BatchWorkflowError(f"Missing package artifact {key}: {source}")
         _atomic_copy(source, final_dir / FINAL_NAMES[key])
-    if not _final_bundle_complete(paths):
+    if not _final_bundle_complete(paths, source_review_required=source_review_required):
         raise BatchWorkflowError(
             f"{paper['slug']}: packaged bundle failed post-copy verification."
         )
@@ -605,7 +628,9 @@ def cmd_audit(args: argparse.Namespace) -> int:
             "final_bundle": (
                 None
                 if paper["stage"] == "skipped_existing"
-                else _final_bundle_complete(paths)
+                else _final_bundle_complete(
+                    paths, source_review_required=paper.get("source_review_required") is True,
+                )
             ),
         }
         if paper["stage"] not in _terminal_stages(ledger):

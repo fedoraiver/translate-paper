@@ -220,6 +220,65 @@ class BatchWorkflowTests(unittest.TestCase):
                 self.assertFalse((paths["final_dir"] / filename).exists())
             self.assertEqual((root / "source.pdf").read_bytes(), b"%PDF source")
 
+    def test_source_review_report_remains_required_after_work_manifest_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger_path = self.make_batch(root)
+            ledger, path = batch_workflow.load_ledger(ledger_path)
+            ledger["zotero_enabled"] = False
+            write_json(ledger_path, ledger)
+            self.make_validated_artifacts(root)
+            paths = batch_workflow._paper_paths(ledger, path, ledger["papers"][0])
+            manifest_path = paths["work_dir"] / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["source_review"]["applied_operations"] = 1
+            write_json(manifest_path, manifest)
+            review_path = paths["source_review_report"]
+            review = json.loads(review_path.read_text(encoding="utf-8"))
+            review["applied_operations"] = 1
+            write_json(review_path, review)
+            write_ready_report(manifest_path)
+
+            with mock.patch("builtins.print"):
+                batch_workflow.cmd_package(argparse.Namespace(ledger=ledger_path, slug="01-paper"))
+            packaged, _ = batch_workflow.load_ledger(ledger_path)
+            self.assertIs(packaged["papers"][0]["source_review_required"], True)
+
+            manifest_path.unlink()
+            audit_path = root / "batch-audit.json"
+            args = argparse.Namespace(ledger=ledger_path, report=audit_path, zotero=False)
+            final_review = paths["final_dir"] / batch_workflow.FINAL_NAMES["source_review_report"]
+            self.assertTrue(final_review.is_file())
+            with mock.patch("builtins.print"):
+                self.assertEqual(batch_workflow.cmd_audit(args), 0)
+                final_review.unlink()
+                self.assertEqual(batch_workflow.cmd_audit(args), 1)
+            audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            self.assertIs(audit["papers"][0]["final_bundle"], False)
+
+    def test_zotero_audit_uses_packaged_identity_after_staging_metadata_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger_path = self.make_batch(root)
+            self.make_validated_artifacts(root)
+            ledger, path = batch_workflow.load_ledger(ledger_path)
+            paper = ledger["papers"][0]
+            paths = batch_workflow._paper_paths(ledger, path, paper)
+            metadata = {"title": "Exact Paper Title", "date": "2020", "_sourceParentKey": "PARENT1"}
+            write_json(paths["metadata"], metadata)
+            with mock.patch("builtins.print"):
+                batch_workflow.cmd_package(argparse.Namespace(ledger=ledger_path, slug="01-paper"))
+            paths["metadata"].unlink()
+
+            target = {"library_type": "user", "library_id": "0"}
+            with (
+                mock.patch.object(batch_workflow.zotero_ingest, "resolve_target", return_value=target),
+                mock.patch.object(batch_workflow.zotero_ingest, "Client"),
+                mock.patch.object(batch_workflow.zotero_ingest, "local_matches", return_value=[]) as matches,
+            ):
+                batch_workflow.audit_paper_zotero(ledger, path, paper)
+            self.assertEqual(matches.call_args.args, (metadata,))
+
     def test_strict_validation_flag_is_required(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -300,6 +359,95 @@ class BatchWorkflowTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(ledger["papers"][0]["stage"], "skipped_existing")
         self.assertEqual(ledger["papers"][0]["zotero_parent_key"], "PARENT1")
+
+    def test_mixed_batch_checks_actual_collection_for_each_paper(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = self.make_batch(Path(directory))
+            ledger, _ = batch_workflow.load_ledger(ledger_path)
+            fallback = ledger["zotero_target"]
+            topic = {"id": "user:0/collections/GRAPHICS", "name": "Graphics"}
+            ledger["papers"].append({
+                **ledger["papers"][0], "order": 2, "slug": "02-paper",
+                "title": "Second Paper", "identity": {"doi": "10.1000/second"},
+                "work_dir": "second-work", "final_dir": "second-final",
+                "zotero_target": topic,
+            })
+            write_json(ledger_path, ledger)
+
+            keys = {fallback["id"]: "FALLBACK", topic["id"]: "GRAPHICS"}
+            parents = {
+                paper["title"]: {
+                    "key": f"PARENT{paper['order']}",
+                    "_raw": {"library": {"type": "user"}, "data": {"collections": ["FALLBACK"]}},
+                }
+                for paper in ledger["papers"]
+            }
+
+            def resolve(target_id, name):
+                return {"id": target_id, "name": name, "collection_key": keys[target_id],
+                        "library_type": "user", "library_id": "0"}
+
+            ingestion = batch_workflow.zotero_ingest
+            with (
+                mock.patch.object(ingestion, "resolve_target", side_effect=resolve) as targets,
+                mock.patch.object(ingestion, "Client") as client,
+                mock.patch.object(ingestion, "local_matches",
+                                  side_effect=lambda metadata, **kw: [parents[metadata["title"]]]),
+                mock.patch.object(ingestion, "fetch_local_children", return_value=[]),
+                mock.patch.object(ingestion, "verify_generated_children",
+                                  side_effect=lambda *a, **kw: {"ok": True, "errors": []}),
+                mock.patch("builtins.print") as output,
+            ):
+                client.return_value.__enter__.return_value.server_id = "test-server"
+                self.assertEqual(batch_workflow.cmd_audit_zotero(argparse.Namespace(ledger=ledger_path)), 1)
+                result = json.loads(output.call_args.args[0])
+                self.assertTrue(result["papers"]["01-paper"]["translated"])
+                wrong_collection = result["papers"]["02-paper"]["verification"]
+                self.assertFalse(wrong_collection["ok"])
+                self.assertEqual(wrong_collection["target"]["id"], topic["id"])
+                self.assertIn("requested library/collection", wrong_collection["errors"][-1])
+                self.assertEqual(targets.call_args_list, [
+                    mock.call(fallback["id"], fallback["name"]),
+                    mock.call(topic["id"], topic["name"]),
+                ])
+                saved, _ = batch_workflow.load_ledger(ledger_path)
+                self.assertEqual([p["stage"] for p in saved["papers"]], ["skipped_existing", "queued"])
+
+                parents["Second Paper"]["_raw"]["data"]["collections"].append("GRAPHICS")
+                self.assertEqual(batch_workflow.cmd_audit_zotero(argparse.Namespace(ledger=ledger_path)), 0)
+            saved, _ = batch_workflow.load_ledger(ledger_path)
+        self.assertEqual([p["stage"] for p in saved["papers"]], ["skipped_existing", "skipped_existing"])
+        self.assertEqual(saved["papers"][1]["zotero_verification"]["target"]["id"], topic["id"])
+
+    def test_zotero_batch_without_fallback_requires_a_target_for_each_paper(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = self.make_batch(Path(directory))
+            ledger, _ = batch_workflow.load_ledger(ledger_path)
+            ledger["papers"][0]["zotero_target"] = ledger.pop("zotero_target")
+            ledger["papers"].append({
+                **ledger["papers"][0], "order": 2, "slug": "02-paper",
+                "title": "Second Paper",
+            })
+            write_json(ledger_path, ledger)
+            loaded, _ = batch_workflow.load_ledger(ledger_path)
+            self.assertEqual(loaded["papers"], ledger["papers"])
+
+            del ledger["papers"][1]["zotero_target"]
+            write_json(ledger_path, ledger)
+            with self.assertRaisesRegex(batch_workflow.BatchWorkflowError, "02-paper: .*zotero_target"):
+                batch_workflow.load_ledger(ledger_path)
+
+    def test_malformed_paper_target_does_not_fall_back_to_batch_target(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = self.make_batch(Path(directory))
+            ledger, _ = batch_workflow.load_ledger(ledger_path)
+            for invalid in (None, [], {}, {"id": "C2"}, {"id": 2, "name": "Graphics"},
+                            {"id": "C2", "name": " "}, {"id": " ", "name": "Graphics"}):
+                with self.subTest(invalid=invalid):
+                    ledger["papers"][0]["zotero_target"] = invalid
+                    write_json(ledger_path, ledger)
+                    with self.assertRaisesRegex(batch_workflow.BatchWorkflowError, "01-paper: paper zotero_target"):
+                        batch_workflow.load_ledger(ledger_path)
 
     def test_record_zotero_requires_live_pdf_and_latex_verification(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -1,6 +1,6 @@
 ---
 name: translate-paper
-description: Translate academic-paper PDFs or requested textbook chapters into Chinese, preserving original visuals and native mathematics and delivering a validated Chinese PDF and editable LaTeX source ZIP. Supports resumable batches and in-scope Zotero delivery. Use when explicitly requested.
+description: Translate academic papers and selected textbook chapters into Chinese while preserving visuals and native mathematics. Deliver a verified Chinese PDF and rebuildable LaTeX ZIP. Use for explicit translate-paper requests, including fresh Zotero retranslation, delivery recovery, and cleanup of completed runs.
 ---
 
 # Translate paper
@@ -11,9 +11,9 @@ upload `原文 PDF`, `中文翻译 PDF`, and `LaTeX 源码包`. For chapters und
 that already has its full PDF, preserve that full-book attachment and add only
 the chapter translation PDF and source ZIP; never upload redundant chapter excerpts.
 Do not generate translation Markdown, a Chinese summary, or an extra local original
-PDF copy. Read the original as an immutable input; chapter excerpts are working
-inputs only. Retain required metadata, validation reports and recovery inputs;
-`translations.jsonl` remains the translation authority. Do not create Zotero notes.
+PDF copy. Read the original as an immutable input. Chapter excerpts are working
+inputs. `translations.jsonl` is authoritative while work is active. The verified
+LaTeX ZIP carries its accepted snapshot. Do not create Zotero notes.
 Use Codex translators, a separate PDF producer and independent visual reviewer,
 with role settings from [reasoning-policy.md](references/reasoning-policy.md).
 Keep the coordinator's current model/effort. Translation services and local
@@ -21,10 +21,14 @@ translation models are forbidden; scripts do deterministic processing only.
 
 ## Start or resume
 
+For Zotero-only troubleshooting, read the [delivery recovery routing](references/zotero-ingestion.md#delivery-recovery-routing)
+first. Resolve the saved receipt and inspect the live attachments before choosing
+the command. Reuse accepted translation artifacts whose hashes still match.
+
 1. Resolve project instructions, source, range, output locations, and Zotero scope.
-   Resume from the active manifest in `run-state.json` (or its configured existing
-   equivalent), then inspect current reports. `translations.jsonl` remains the
-   translation authority; the state file is only a recovery pointer. See
+   Resume active work from the manifest in `run-state.json` (or its configured
+   equivalent). For a completed run, start with the final bundle and delivery
+   evidence. See
    [agent-workflow.md](references/agent-workflow.md#recovery-pointer).
 2. Read [agent-workflow.md](references/agent-workflow.md) and
    [reasoning-policy.md](references/reasoning-policy.md) once for dispatch. Read
@@ -45,11 +49,11 @@ translation models are forbidden; scripts do deterministic processing only.
 
 Never modify the source PDF or directly edit Zotero's database or storage. Use
 supported APIs for library changes. Do not use
-computer-use as a fallback. For an explicitly fresh retranslation, copy the
-original source and metadata to a fresh work directory; do not reuse old Chinese
-prose. Identify prior artifacts from the item and known output paths, not a broad
-filesystem crawl. Normally replace old Zotero artifacts only after the new bundle
-passes acceptance; honor an explicit request to delete first.
+computer-use as a fallback. For a fresh retranslation, start in a fresh work
+directory using the immutable original and a new Chinese checkpoint. Look for
+source-only review evidence at the item's known output paths and accept it only
+after current checks against the source. For an existing Zotero translation, use
+[the exact-parent retranslation route](references/zotero-existing-parent.md#fresh-paper-retranslation).
 
 ## Execution gates
 
@@ -93,11 +97,12 @@ review; byte-identical copies do not. Automated success never substitutes for
 image inspection. Require the hash-bound visual report and checker to pass.
 
 **Deliver.** Package only the exact accepted PDF and passing reports. Complete any
-requested project links, then in-scope Zotero delivery and three-file paper or two-file chapter
-byte verification. Select the route in [zotero-ingestion.md](references/zotero-ingestion.md):
-use the pinned Pyzotero local API for both new-parent imports and existing-parent
-chapter attachments; keep the independent Zotero plugin only for Desktop setup. On a request to continue uploading, inspect live files
-and the delivery ledger first; report completion when nothing is missing.
+requested project links, then in-scope Zotero delivery. For each paper, resolve
+its subject collection and require live membership readback alongside file-byte
+verification. Follow [zotero-ingestion.md](references/zotero-ingestion.md) for the
+collection and delivery routes. Verify all three paper files or both chapter files.
+Use the pinned Pyzotero local API for new-parent imports and exact-parent
+attachments. Keep the independent Zotero plugin for Desktop setup.
 Batch mode continues until its ledger audit is complete. Do not
 commit, publish, or modify unrelated resources merely because translation ran.
 Honor an explicitly requested existing parent; preserve it and its other children.
@@ -108,6 +113,11 @@ full-book PDFs; only redundant chapter excerpts and unwanted Markdown/summaries
 are eligible. It never replaces parents or requires Markdown/summary generation.
 Search only the specified directories for
 missing existing source ZIPs; do not regenerate them when the user requests search only.
+
+**Clean up.** After final local verification, any in-scope Zotero readback, and
+any batch audit pass, delete the run-owned intermediate files. Follow
+[cleanup after delivery](references/production.md#cleanup-after-delivery) for
+the retention boundary and post-cleanup checks.
 
 ## Keep work bounded and recoverable
 
@@ -127,8 +137,9 @@ missing existing source ZIPs; do not regenerate them when the user requests sear
   progress updates; do not repeatedly poll unchanged logs or ask agents to restate
   a completed handoff.
 - Update the recovery pointer at accepted batches and stage transitions. Reuse
-  checks only for unchanged inputs; retain failed reviews and their previews.
-- Continue through repair, review, packaging, and in-scope ingestion in the same
+  checks only for unchanged inputs. Keep failed reviews and their previews
+  until the accepted candidate has cleared all delivery gates.
+- Continue through repair, review, packaging, in-scope ingestion and cleanup in the same
   task. Length, context pressure, and a saved checkpoint are not stopping points.
   Stop only for missing user decisions, source/access/capabilities, authorization,
   or unavailable external state; record the blocker and precise resume point.

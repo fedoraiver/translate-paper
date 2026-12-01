@@ -115,7 +115,7 @@ literal, variables retain subscripts/primes, and program keywords remain code.
 ## Delivery
 
 Use the project's final PDF and intermediate-artifact directories from the
-start. Retain the provenance and replayable review files with the work state.
+start. Keep the provenance and replayable review files while work is active.
 Check the final PDF's
 opening and closing pages, exercise/proof paragraph breaks, diagram captions,
 footnote anchors, and long expressions even after strict validation passes.
@@ -125,3 +125,9 @@ Check all occurrences of the chapter, including repeated reading assignments.
 Link the final verified PDF; preserve existing buttons, original links, and
 completion controls. Do not infer permission to ingest into Zotero from the
 presence of `zotero-item.json` in a local-only bundle.
+
+After delivery, [clean up the work](production.md#cleanup-after-delivery).
+Retain `source-provenance.json` with the final bundle. If an audit depends on
+the excerpt, first verify the exact excerpt can be recovered from the retained
+full-book PDF and recorded range/crop, or keep that audit input until the
+dependency is resolved.

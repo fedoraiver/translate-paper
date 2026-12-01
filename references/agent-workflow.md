@@ -59,13 +59,15 @@ not permit concurrent writes to a canonical checkpoint or shared review file.
 
 ## Dependencies and safe parallel work
 
-Record the job's concurrency limit and agent-freshness policy before dispatch.
-Count actually running agents using the collaboration runtime, not stale ledger
-assignments. When the user requests a full pipeline of three agents, refill a
-free slot with the next independent, ready chapter/role without waiting for a
-manual reminder. Never exceed the limit or manufacture work to fill slots;
-serial checkpoint merges, final uploads, and dependency waits can leave fewer
-agents running. Do not start production or visual review before its gates pass.
+Record the concurrency and agent-freshness policy before dispatch. When requested,
+assign one dedicated coordinator per paper. Track the cap on active paper
+coordinators separately from the cap on all active descendants, including nested
+workers. Use the runtime's confirmed capacity. A source-ready coordinator can
+save its exact preflight and packet hashes, hand back its slot, and resume from
+that checkpoint when a dependent role can run. Use free slots for a different
+paper's preparation or independent sections under one coordinator as the caps
+allow. Refill on completion without a manual reminder. Keep serial merges and
+delivery with their assigned owners.
 
 1. Resolve the source boundary, source flow, display ownership and glossary;
    pass `paper_preflight.py`, then freeze units and tokens. Source-review
@@ -121,7 +123,7 @@ when measured; do not manufacture token counts from characters or file size.
 
 ## Recovery pointer
 
-Use one `<paper-root>/run-state.json`, or configure the existing equivalent via
+During active work, use one `<paper-root>/run-state.json`, or configure the existing equivalent via
 `manifest.paths.run_state`. `paper_state.py --manifest <manifest>` reads it;
 `--stage <stage> --next-action "..."` updates it. Optional `--fields <json>` accepts
 assignments, input hashes, accepted reports, open findings, repair revision and
@@ -137,7 +139,8 @@ remain available. Resume via `active_manifest` before reading root-level text.
 ## Continuity and unavailable tools
 
 Wait for assigned work and continue through merge, render, review, repair,
-packaging, and in-scope Zotero verification without asking the user to resume.
+packaging, in-scope Zotero verification and
+[cleanup](production.md#cleanup-after-delivery) without asking the user to resume.
 Before compaction, persist role ownership, input revisions, accepted artifact
 paths, unresolved findings, and next work in the existing paper checkpoint;
 resume from those artifacts rather than repeating completed translation.
