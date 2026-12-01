@@ -313,6 +313,8 @@ class LocalLibrary:
         self.fail_upload = False
         self.lose_create = False
         self.lose_registration = False
+        self.windows_zip_mime = False
+        self.fail_zip_patch = False
         self.authorize_status = 200
         self.remember = True
         self.rate_limit = False
@@ -339,6 +341,8 @@ class LocalLibrary:
             return self.response(request, status=412, content=b"Zotero-Server-ID does not match this server")
         if path == "/api/itemTypes":
             return self.response(request, [{"itemType": "journalArticle", "localized": "Article"}])
+        if path == "/api/itemFields":
+            return self.response(request, [{"field": "title", "localized": "Title"}])
         if path == "/api/local/authorize":
             return self.response(request, {"key": "test-local-secret", "remember": self.remember}, self.authorize_status)
         if path == "/api/users/0/groups":
@@ -378,6 +382,8 @@ class LocalLibrary:
                     return self.response(request, status=400, content=b"wrong md5")
                 self.files[key] = body
                 self.items[key]["data"].update(md5=upload["md5"], filename=upload["filename"])
+                if self.windows_zip_mime and upload["filename"].endswith(".zip"):
+                    self.items[key]["data"]["contentType"] = sdk.WINDOWS_ZIP_MIME
                 self.version += 1
                 self.items[key]["version"] = self.items[key]["data"]["version"] = self.version
                 if self.lose_registration:
@@ -416,6 +422,17 @@ class LocalLibrary:
                 self.items.pop(removed, None)
                 self.files.pop(removed, None)
             self.version += 1
+            return self.response(request, status=204)
+        if request.method == "PATCH":
+            if self.fail_zip_patch:
+                self.fail_zip_patch = False
+                raise httpx2.ReadTimeout("ZIP MIME update interrupted", request=request)
+            row = self.items[key]
+            if request.headers.get("If-Unmodified-Since-Version") != str(row["version"]):
+                return self.response(request, status=412, content=b"attachment changed")
+            row["data"].update(json.loads(request.read()))
+            self.version += 1
+            row["version"] = row["data"]["version"] = self.version
             return self.response(request, status=204)
         if key not in {None, "top"} and len(segments) == 5:
             if key not in self.items:
@@ -517,6 +534,112 @@ class SDKDeliveryTests(unittest.TestCase):
     def parent(self, key="PARENT01"):
         self.library.items[key] = self.library.row({**self.metadata, "key": key, "collections": ["COLLECT1"]})
         return key
+
+    def classify(self, *keys, execute=False, target="user:0/collections/COLLECT1", target_name=None):
+        values = ["classify", "--target-id", target]
+        for key in keys:
+            values.extend(["--parent-key", key])
+        if execute:
+            values.append("--yes-classify")
+        if target_name is not None:
+            values.extend(["--target-name", target_name])
+        args = ingest.build_parser().parse_args(values)
+        with mock.patch.object(ingest, "dump_json") as output:
+            args.func(args)
+        return output.call_args.args[0]
+
+    def test_classify_preview_validates_all_items_without_authorization_or_writes(self):
+        pending, already = self.parent(), self.parent("PARENT02")
+        self.library.items[pending]["data"]["collections"] = ["OTHER001"]
+        with mock.patch("zotero_credentials.read_local_credential") as authorize:
+            result = self.classify(pending.lower(), already, pending, target_name="Papers")
+        authorize.assert_not_called()
+        self.assertFalse(result["executed"])
+        self.assertEqual(result["target"]["id"], "user:0/collections/COLLECT1")
+        self.assertEqual([row["key"] for row in result["parents"]], [pending, already])
+        self.assertEqual([row["status"] for row in result["parents"]], ["pending", "already-classified"])
+        self.assertEqual(result["parents"][0]["actual"], ["OTHER001"])
+        self.assertEqual(result["parents"][0]["planned"], ["OTHER001", "COLLECT1"])
+        self.assertTrue(all(request.method == "GET" for request in self.library.requests))
+
+    def test_classify_adds_membership_only_and_repeats_without_authorization(self):
+        parent = self.parent()
+        self.library.items[parent]["data"]["collections"] = ["OTHER001"]
+        child = self.library.row({"key": "CHILD001", "itemType": "attachment", "parentItem": parent})
+        self.library.items[child["key"]] = copy.deepcopy(child)
+        before = copy.deepcopy(self.library.items[parent]["data"])
+        result = self.classify(parent, execute=True)
+        self.assertTrue(result["executed"])
+        self.assertEqual(result["parents"][0]["status"], "verified")
+        self.assertEqual(result["parents"][0]["actual"], ["OTHER001", "COLLECT1"])
+        changes = [request for request in self.library.requests if request.method != "GET"]
+        self.assertEqual([(r.method, r.url.path) for r in changes], [("PATCH", f"/api/users/0/items/{parent}")])
+        self.assertEqual(json.loads(changes[0].read()), {"key": parent, "version": before["version"],
+                                                         "collections": ["OTHER001", "COLLECT1"]})
+        self.assertEqual(changes[0].headers["If-Unmodified-Since-Version"], str(before["version"]))
+        current = self.library.items[parent]["data"]
+        self.assertEqual(current, {**before, "collections": ["OTHER001", "COLLECT1"], "version": current["version"]})
+        self.assertEqual(self.library.items[child["key"]], child)
+
+        request_count = len(self.library.requests)
+        with mock.patch("zotero_credentials.read_local_credential") as authorize:
+            repeated = self.classify(parent, execute=True)
+        authorize.assert_not_called()
+        self.assertEqual(repeated["parents"][0]["status"], "already-classified")
+        self.assertTrue(all(request.method == "GET" for request in self.library.requests[request_count:]))
+
+    def test_classify_rejects_invalid_parent_or_noncanonical_collection_before_writes(self):
+        active, invalid = self.parent(), self.parent("PARENT02")
+        self.library.items[active]["data"]["collections"] = ["OTHER001"]
+        bibliographic = copy.deepcopy(self.library.items[invalid])
+        for invalid_fields in ({"deleted": 1}, {"itemType": "note"},
+                               {"itemType": "attachment"}, {"itemType": "annotation"},
+                               {"parentItem": active}):
+            with self.subTest(invalid_fields=invalid_fields):
+                self.library.items[invalid] = copy.deepcopy(bibliographic)
+                self.library.items[invalid]["data"].update(invalid_fields)
+                with self.assertRaisesRegex(sdk.ZoteroError, "active top-level bibliographic item"):
+                    self.classify(active, invalid, execute=True)
+        self.library.items[invalid] = {**bibliographic, "library": {"type": "group", "id": 42}}
+        with self.assertRaisesRegex(sdk.ZoteroError, "target library"):
+            self.classify(active, invalid, execute=True)
+        for target in ("user:0", "C11"):
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(sdk.ZoteroError, "canonical collection"):
+                    self.classify(active, execute=True, target=target)
+        with self.assertRaisesRegex(sdk.ZoteroError, "ID/name mismatch"):
+            self.classify(active, execute=True, target_name="Elsewhere")
+        self.assertTrue(all(request.method == "GET" for request in self.library.requests))
+
+    def test_classify_conflict_stops_and_unanswered_success_is_verified_by_readback(self):
+        parent, later = self.parent(), self.parent("PARENT02")
+        for key in (parent, later):
+            self.library.items[key]["data"]["collections"] = ["OTHER001"]
+        handle = self.library.handle
+
+        def concurrent_update(request):
+            if request.method == "PATCH":
+                self.library.requests.append(request)
+                return self.library.response(request, status=412, content=b"item changed")
+            return handle(request)
+
+        with mock.patch.object(self.library, "handle", side_effect=concurrent_update):
+            with self.assertRaisesRegex(sdk.ZoteroError, f"Cannot verify classification of {parent}"):
+                self.classify(parent, later, execute=True)
+        self.assertEqual(self.library.items[later]["data"]["collections"], ["OTHER001"])
+        self.assertEqual(self.library.requests[-1].method, "GET")
+        self.assertTrue(self.library.requests[-1].url.path.endswith(f"/{parent}"))
+
+        def lost_response(request):
+            response = handle(request)
+            if request.method == "PATCH":
+                raise httpx2.ReadTimeout("lost classification response", request=request)
+            return response
+
+        with mock.patch.object(self.library, "handle", side_effect=lost_response):
+            result = self.classify(parent, execute=True)
+        self.assertEqual(result["parents"][0]["status"], "verified")
+        self.assertEqual(result["parents"][0]["actual"], ["OTHER001", "COLLECT1"])
 
     def cleanup_manifest(self):
         parent = self.parent()
@@ -740,6 +863,16 @@ class SDKDeliveryTests(unittest.TestCase):
         self.assertFalse(self.receipt.exists())
         self.assertFalse(any(r.method != "GET" for r in self.library.requests))
 
+    def test_new_paper_delivery_requires_a_collection(self):
+        for mode in ("ingest", "attach"):
+            with self.subTest(mode=mode):
+                args = self.args(mode, parent="PARENT01" if mode == "attach" else None)
+                args.target_id = "user:0"
+                with self.assertRaisesRegex(ingest.ZoteroError, "requires a collection"):
+                    args.func(args)
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(all(request.method == "GET" for request in self.library.requests))
+
     def test_delivery_does_not_require_local_only_files(self):
         for role in ingest.LOCAL_ONLY_TITLES:
             self.paths[role].unlink()
@@ -811,6 +944,43 @@ class SDKDeliveryTests(unittest.TestCase):
                 self.assertEqual(len(self.library.files), 3)
                 before = len(self.library.requests)
                 self.resume()
+                self.assertTrue(all(r.method == "GET" for r in self.library.requests[before:]))
+
+    def interrupted_zip_delivery(self):
+        self.library.windows_zip_mime = True
+        self.library.fail_zip_patch = True
+        with self.assertRaisesRegex(sdk.ZoteroError, "ZIP MIME update interrupted"):
+            self.deliver()
+        receipt = json.loads(self.receipt.read_text(encoding="utf-8"))
+        key = next(row["key"] for row in receipt["files"] if row["role"] == ingest.LATEX_SOURCE_TITLE)
+        self.assertEqual(self.library.items[key]["data"]["contentType"], sdk.WINDOWS_ZIP_MIME)
+        return key
+
+    def test_resume_normalizes_registered_zip_without_uploading_it_again(self):
+        key = self.interrupted_zip_delivery()
+        before = len(self.library.requests)
+        self.resume()
+        writes = [r for r in self.library.requests[before:]
+                  if r.method != "GET" and key in r.url.path]
+        self.assertEqual([(r.method, r.url.path) for r in writes], [("PATCH", f"/api/users/0/items/{key}")])
+        self.assertEqual(set(json.loads(writes[0].read())), {"key", "version", "contentType"})
+        self.assertEqual(self.library.items[key]["data"]["contentType"], sdk.ZIP_MIME)
+        self.assertEqual(len(self.library.files), 3)
+        before = len(self.library.requests)
+        self.resume()
+        self.assertTrue(all(r.method == "GET" for r in self.library.requests[before:]))
+
+    def test_resume_rejects_different_or_missing_bytes_before_zip_mime_update(self):
+        key = self.interrupted_zip_delivery()
+        for file in (b"different zip bytes", None):
+            with self.subTest(file=file):
+                if file is None:
+                    self.library.files.pop(key)
+                else:
+                    self.library.files[key] = file
+                before = len(self.library.requests)
+                with self.assertRaisesRegex(sdk.ZoteroError, "different bytes|no stored file"):
+                    self.resume()
                 self.assertTrue(all(r.method == "GET" for r in self.library.requests[before:]))
 
     def test_five_file_paper_receipt_keeps_original_and_drops_markdown_summary(self):
@@ -973,7 +1143,8 @@ class SDKDeliveryTests(unittest.TestCase):
                     ingest.cmd_authorize(args)
             self.library.authorize_status = 200
             before = len(self.library.requests)
-            ingest.cmd_status(ingest.build_parser().parse_args(["status"]))
+            with mock.patch.object(ingest, "read_local_credential", return_value=None):
+                ingest.cmd_status(ingest.build_parser().parse_args(["status"]))
             self.assertTrue(all(r.method == "GET" for r in self.library.requests[before:]))
 
     def test_sdk_errors_redact_web_and_local_secrets(self):

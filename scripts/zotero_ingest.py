@@ -22,7 +22,8 @@ from typing import Any
 
 from export_latex_project import validate_archive
 from zotero_credentials import DEFAULT_TARGET, read_credential, read_local_credential, save_local_credential
-from zotero_client import (Client, ZoteroError, authorization_lock, redact, resolve_target,
+from zotero_client import (Client, WINDOWS_ZIP_MIME, ZIP_MIME, ZoteroError, authorization_lock,
+                           redact, resolve_target,
                            target_catalog)
 
 for _stream in (sys.stdout, sys.stderr):
@@ -576,14 +577,18 @@ def _parent(client: Client, key: str, metadata: dict[str, Any]) -> dict[str, Any
     return item
 
 
-def _check_attachment(child: dict[str, Any], record: dict[str, Any], parent_key: str):
+def _check_attachment(child: dict[str, Any], record: dict[str, Any], parent_key: str, *,
+                      allow_zip_alias: bool = False):
     data = item_data(child)
+    mime = record["mime"]
+    allowed_mimes = {"text/markdown", "text/plain"} if mime == "text/markdown" else {mime}
+    if allow_zip_alias and mime == ZIP_MIME:
+        allowed_mimes.add(WINDOWS_ZIP_MIME)
     if (data.get("parentItem") != parent_key or data.get("itemType") != "attachment"
             or data.get("title") != record["title"]
             or data.get("linkMode") not in {"imported_file", "imported_url"}
             or Path(data.get("filename", "")).suffix.lower() != Path(record["path"]).suffix.lower()
-            or data.get("contentType") not in ({"text/markdown", "text/plain"}
-                if record["mime"] == "text/markdown" else {record["mime"]})):
+            or data.get("contentType") not in allowed_mimes):
         raise ZoteroError("An attachment has a conflicting parent, title, type, or filename.")
 
 
@@ -602,11 +607,16 @@ def _reconcile(client: Client, receipt: dict[str, Any], receipt_path: Path):
         else:
             child = keyed
         if child is not None:
-            _check_attachment(child, record, receipt["parent_key"])
+            _check_attachment(child, record, receipt["parent_key"], allow_zip_alias=keyed is not None)
             actual = _stored_identity(client, child)
             if actual is not None and actual != receipt["expected_hashes"][record["role"]]:
                 raise ZoteroError("An existing attachment contains different bytes; refusing overwrite.")
-            record["status"] = "verified" if actual is not None else "metadata-created"
+            if record["mime"] == ZIP_MIME and item_data(child).get("contentType") == WINDOWS_ZIP_MIME:
+                if actual is None:
+                    raise ZoteroError("The ZIP MIME alias has no stored file to verify.")
+                record["status"] = "mime-pending"
+            else:
+                record["status"] = "verified" if actual is not None else "metadata-created"
             record["confirmed"] = True
         elif record.get("confirmed"):
             raise ZoteroError("A previously confirmed attachment disappeared.")
@@ -664,6 +674,15 @@ def _deliver(client: Client, receipt: dict[str, Any], receipt_path: Path):
         for record in receipt["files"]:
             if record["status"] == "verified":
                 continue
+            if record["status"] == "mime-pending":
+                child = client.item(record["key"])
+                _check_attachment(child, record, receipt["parent_key"], allow_zip_alias=True)
+                if _stored_identity(client, child) != receipt["expected_hashes"][record["role"]]:
+                    raise ZoteroError("Stored ZIP changed before MIME repair; refusing metadata update.")
+                client.normalize_zip_mime(child)
+                record["status"] = "verified"
+                _write_upload_receipt(receipt_path, receipt)
+                continue
             if record["status"] == "pending":
                 record["status"] = "creating-metadata"
                 _write_upload_receipt(receipt_path, receipt)
@@ -692,6 +711,8 @@ def cmd_delivery(args: argparse.Namespace) -> int:
     metadata = load_metadata(args.metadata)
     paths = _accepted_files(args, metadata)
     target = resolve_target(args.target_id, args.target_name)
+    if needs_paper_source(metadata) and not target.get("collection_key"):
+        raise ZoteroError("Paper delivery requires a collection. Resolve its subject with targets.")
     mode = args.command
     receipt_path = Path(args.receipt).resolve() if args.receipt else Path(args.metadata).resolve().parent / "zotero-upload.json"
     if receipt_path.exists():
@@ -887,6 +908,66 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_targets(args: argparse.Namespace) -> int:
     dump_json(target_catalog())
+    return 0
+
+
+def _classification_parent(client: Client, key: str, library_target: dict[str, Any]) -> dict[str, Any]:
+    item = client.item(key)
+    data = item_data(item)
+    if (data.get("key") != key or not target_matches(item, library_target)
+            or data.get("deleted") or data.get("parentItem")
+            or data.get("itemType") in {None, "", "attachment", "note", "annotation"}):
+        raise ZoteroError(f"{key} is not an active top-level bibliographic item in the target library.")
+    collections = data.get("collections")
+    if (type(data.get("version")) is not int or not isinstance(collections, list)
+            or not all(isinstance(value, str) and value for value in collections)):
+        raise ZoteroError(f"{key} has no verifiable version or collection membership list.")
+    return data
+
+
+def cmd_classify(args: argparse.Namespace) -> int:
+    target = resolve_target(args.target_id, args.target_name)
+    collection = target.get("collection_key")
+    if not collection or args.target_id != target["id"]:
+        raise ZoteroError("Specify a canonical collection ID from targets.")
+    library_target = {**target, "collection_key": None}
+    keys = list(dict.fromkeys(value.strip().upper() for value in args.parent_key))
+    if any(not re.fullmatch(r"[A-Z0-9]{8}", key) for key in keys):
+        raise ZoteroError("Use exact eight-character Zotero parent item keys.")
+    with Client(target["library_type"], target["library_id"]) as client:
+        parents = [_classification_parent(client, key, library_target) for key in keys]
+        if args.yes_classify and any(collection not in record["collections"] for record in parents):
+            client.require_write_key()
+        results = []
+        for parent in parents:
+            key = parent["key"]
+            previous = parent["collections"]
+            desired = previous if collection in previous else [*previous, collection]
+            if collection in previous:
+                status, current = "already-classified", previous
+            elif not args.yes_classify:
+                status, current = "pending", previous
+            else:
+                write_error = None
+                try:
+                    client.call("update_item", {"key": key, "version": parent["version"],
+                                                "collections": desired})
+                except ZoteroError as exc:
+                    write_error = exc
+                try:
+                    current = _classification_parent(client, key, library_target)["collections"]
+                except ZoteroError as exc:
+                    raise ZoteroError(f"Cannot verify classification of {key}. "
+                                      f"Repeat the same classify command to reconcile. {exc}") from None
+                if not set(desired).issubset(current):
+                    detail = str(write_error) if write_error else "Target or original memberships missing on readback."
+                    raise ZoteroError(f"Cannot verify classification of {key}. "
+                                      f"Repeat the same classify command to reconcile. {detail}")
+                status = "verified"
+            results.append({"key": key, "title": parent.get("title"), "status": status,
+                            "before": previous, "planned": desired, "actual": current})
+        dump_json({"ok": True, "executed": args.yes_classify, "source": "local",
+                   "server_id": client.server_id, "target": target, "parents": results})
     return 0
 
 
@@ -1122,6 +1203,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--credential-target", default=DEFAULT_TARGET, help="Web credential target, used only for --include-web.")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, function in (("status", cmd_status), ("targets", cmd_targets), ("search", cmd_search),
+                           ("classify", cmd_classify),
                            ("delete", cmd_delete), ("ingest", cmd_ingest), ("attach", cmd_delivery),
                            ("resume", cmd_resume), ("verify", cmd_verify), ("authorize", cmd_authorize),
                            ("cleanup", cmd_cleanup), ("attach-source", cmd_attach_source)):
@@ -1130,6 +1212,11 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "cleanup":
             command.add_argument("--manifest", required=True)
             command.add_argument("--yes-cleanup", action="store_true")
+        if name == "classify":
+            command.add_argument("--target-id", required=True)
+            command.add_argument("--target-name")
+            command.add_argument("--parent-key", action="append", required=True)
+            command.add_argument("--yes-classify", action="store_true")
         if name in {"status", "search", "delete", "verify"}:
             command.add_argument("--library-type", choices=["user", "group"], default="user")
             command.add_argument("--library-id", default="0")

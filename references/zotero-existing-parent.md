@@ -34,6 +34,10 @@ cleaning redundant chapter attachments.
 
 ## Preserve and reconcile
 
+For a paper, resolve and check its [subject collection](zotero-collections.md)
+before taking a fresh attachment baseline. Use the collection's exact ID in
+`attach` and `verify`. A chapter follows its book's existing destination.
+
 Before writing, save the parent, all paginated children and each unrelated
 stored file's actual hash (or its confirmed missing-file state). Existing titles
 owned by this delivery are reconciled separately:
@@ -53,6 +57,33 @@ are tolerated; title, parent, file or other metadata changes are rejected.
 Use `resume --receipt <receipt> --yes-resume` after interruption. If every owned
 file already matches, report complete and issue no writes. A new `attach` with a
 new receipt also adopts matching files; it does not duplicate the chapter.
+
+## Fresh paper retranslation
+
+1. Bind the exact parent and immutable original PDF by key and source hash.
+   Inventory any prior Chinese PDF by key, title, version and stored hash.
+   Query notes and annotations under the old PDF explicitly by item type and
+   record their keys. The default child list can omit them.
+2. Accept the new translation PDF and source ZIP locally. If the prior PDF
+   already occupies the delivery title with different bytes, record its state
+   in a separate retirement receipt and use a versioned title update to give
+   it a unique archive title. Resolve uncertain writes from its live key
+   before retrying.
+3. Preview and run `attach --parent-key` with the exact parent's metadata,
+   `--source-pdf`, the accepted final PDF and ZIP paths, the resolved subject
+   collection, and a delivery receipt. Read back all three stored files and
+   confirm the parent belongs to the subject collection. Preserve the original
+   attachment, parent fields and existing collections.
+4. With authorization to retire the prior PDF, move only that attachment to
+   Zotero Trash via a versioned API update after the readback passes. Read the
+   old key including deleted items and verify its recorded descendants by key.
+   Keep both receipts through local work cleanup.
+
+After authorized retirement, use read-only `verify --parent-key <PAPER_KEY>
+--metadata <final>/zotero-item.json --expected-dir <final> --source-pdf
+<original>` with the recorded destination. Verify the old key and its
+descendants separately against the retirement receipt. The earlier upload
+receipt's baseline predates the planned retirement.
 
 ## Verify and report
 

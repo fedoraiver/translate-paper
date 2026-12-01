@@ -1,5 +1,12 @@
 # Zotero ingestion through Pyzotero
 
+- [Readiness and authorization](#responsibilities-and-readiness)
+- [Destination and identity](#destination-and-identity)
+- [New-parent delivery](#new-parent-delivery-and-guarded-replacement)
+- [Recovery routing](#delivery-recovery-routing) and [delivery receipts](#existing-parents-and-recovery)
+- [Verification and batch completion](#verification-and-batch-completion)
+- [Explicit historical attachment cleanup](#explicit-historical-attachment-cleanup)
+
 ## Responsibilities and readiness
 
 All project API operations use the pinned `pyzotero==1.16.0` Python SDK through
@@ -49,13 +56,19 @@ or expired grants leave the delivery receipt intact for a later `resume`.
 Never print keys, put them in command arguments/workspace receipts, or recover
 keys from Zotero profile preferences. Web keys and local keys are separate.
 
+If read-only Desktop access works but Windows Credential Manager returns access
+denied (`WinError 5`), run the same write command in regular Windows PowerShell
+under the Zotero Desktop user's account. Reuse the existing receipt and grant.
+Use `authorize` only if that account has no usable grant.
+
 ## Destination and identity
 
 `targets` returns canonical IDs: `user:0`, `user:0/collections/<key>`,
-`group:<id>`, and `group:<id>/collections/<key>`. Honor the user's explicit
-library/collection; otherwise use the currently selected writable destination,
-or the only writable destination when there is exactly one. Ask only if the
-intended destination cannot be resolved. Pass its exact ID/name to delivery.
+`group:<id>`, and `group:<id>/collections/<key>`. For paper uploads, use
+[subject collection routing](zotero-collections.md) to choose the destination
+for each paper and verify membership. A new paper delivery requires a
+collection ID. For chapters, use the exact existing
+book's destination. Pass the resolved ID and name to delivery.
 
 Legacy `C123` / `L1` are Desktop internal IDs, not API keys. The bridge's complete
 library/collection hierarchy is matched against SDK data. A legacy mapping must
@@ -104,7 +117,7 @@ uv run --script <skill-dir>\scripts\zotero_ingest.py ingest `
   --source-pdf <original-paper.pdf> `
   --translated-pdf <translated.pdf> `
   --latex-source-archive <output-dir>\LaTeX源码包.zip `
-  --target-id user:0/collections/ABCD1234 --target-name "未读论文" `
+  --target-id user:0/collections/ABCD1234 --target-name "渲染与光传输" `
   --receipt <work-dir>\zotero-upload.json
 ```
 
@@ -133,14 +146,36 @@ uv run --script <skill-dir>\scripts\zotero_ingest.py delete `
   --metadata <metadata.json> --item-key <PARENT_KEY>
 ```
 
-Invoking `$translate-paper` remains standing authorization to replace one unique
-guarded match; do not ask again for that operation. Add `--yes-delete` only for
-that authorized deletion. It permanently deletes the one parent and its recorded
+Add `--yes-delete` only when the requested operation authorizes permanent
+replacement of that exact parent. It permanently deletes the parent and its recorded
 children through the SDK, with a local library-version precondition and a limit
 of 50 objects. No chunking or cloud-sync wait is introduced. `--wait-local-seconds`
 is accepted for CLI compatibility but no longer controls a sync wait. For group
 search/delete/verification use `--library-type group --library-id <group-id>`.
-An explicit existing-parent chapter request never authorizes its replacement.
+For delivery to a retained parent, use [attach](zotero-existing-parent.md).
+
+## Delivery recovery routing
+
+Use the active receipt and its live Zotero attachment keys to choose the entry
+point. If the request is upload-only, start here and reuse the accepted PDF and
+ZIP after checking their recorded hashes.
+
+| Receipt and operation | Entry point |
+| --- | --- |
+| In-progress standard `ingest` or `attach` receipt with the original preservation baseline | `zotero_ingest.py resume --receipt <receipt>` for preview, then `--yes-resume` for execution. |
+| Verified retranslation with its prior PDF intentionally moved to Trash | Run read-only verification under the exact parent using the final bundle. Verify retirement separately against its receipt. See [fresh paper retranslation](zotero-existing-parent.md#fresh-paper-retranslation). |
+| Batch replacing bytes under existing attachment keys | Reuse that batch's writeback script, release archives and receipt. Compare each live file with the recorded original and replacement SHA-256. Upload only files matching the original, repair metadata separately for matching replacements, and stop on conflicting hashes or keys. |
+| Fully verified writeback with original-file backups | Report the verified result. When backup removal is requested, use the completed receipt to check the exact directory, keys and original hashes. Delete only those backup copies and retain the receipt as evidence. |
+
+Report separate counts for verified attachments, pending uploads, and
+metadata-only fixes. Standard resume preview checks the receipt and accepted
+inputs. Read live attachments to determine what remains. Confirm completion by
+downloading and verifying the expected stored bytes and attachment metadata.
+Successful standard delivery records `files-verified` in its receipt. For an
+older receipt bound to a library root or reading queue, finish its recorded
+recovery, then use [subject collection routing](zotero-collections.md) to
+complete the paper's classification. Keep the original receipt as attachment
+evidence and run standalone `verify` for the newly confirmed subject collection.
 
 ## Existing parents and recovery
 
@@ -165,6 +200,12 @@ uploaded to the same key. A duplicate title, wrong parent/key, changed input,
 conflicting stored bytes, disappeared confirmed item, or changed server blocks
 writing and preserves evidence. A timeout never proves a POST failed. A completed
 delivery is reverified and reported complete without requiring write credentials.
+
+Windows can register a ZIP as `application/x-zip-compressed`. If an interrupted
+delivery left that alias on the receipt's attachment key, confirm the stored bytes
+match the accepted ZIP before applying a versioned MIME-only update. Resume then
+verifies `application/zip` and the stored bytes. A missing or different file under
+the alias is a conflict.
 
 When resuming an old five-file paper receipt, keep the original PDF, Chinese PDF
 and source ZIP eligible for upload. Move only Markdown and summary records/hashes
@@ -211,6 +252,11 @@ original PDF copy. Existing Zotero summaries, original PDFs and translation
 Markdown are preserved unless the user separately requests a specific cleanup.
 
 ## Explicit historical attachment cleanup
+
+For a superseded Chinese PDF, follow the separately authorized
+[retranslation retirement](zotero-existing-parent.md#fresh-paper-retranslation)
+route. For generated local work files, follow
+[cleanup after delivery](production.md#cleanup-after-delivery).
 
 Use this flow only when the user requests removal of earlier skill-generated
 attachments. It is separate from normal delivery and never replaces a parent.

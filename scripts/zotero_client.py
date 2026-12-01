@@ -15,6 +15,8 @@ import urllib.request
 
 
 LOCAL_BASE = os.environ.get("ZOTERO_LOCAL_BASE_URL", "http://127.0.0.1:23119").rstrip("/")
+ZIP_MIME = "application/zip"
+WINDOWS_ZIP_MIME = "application/x-zip-compressed"
 
 
 class ZoteroError(RuntimeError):
@@ -118,6 +120,8 @@ class Client:
                                                mounts={"file://": _file_transport()} if local else None))
         if local:
             self.zot.endpoint = LOCAL_BASE + "/api"
+            # Preserve the raw bytes when Desktop serves this Windows MIME alias.
+            self.zot.formats[WINDOWS_ZIP_MIME] = self.zot.formats["application/octet-stream"]
 
     def __enter__(self):
         return self
@@ -180,6 +184,11 @@ class Client:
         try:
             key = read_local_credential(self.server_id)
         except (OSError, RuntimeError) as exc:
+            if getattr(exc, "winerror", None) == 5:
+                raise ZoteroError(
+                    "Windows Credential Manager denied access. Rerun the same operation "
+                    "in regular Windows PowerShell while Zotero Desktop is open."
+                ) from None
             raise ZoteroError(f"Cannot read local credential store: {exc}") from None
         if not key:
             raise ZoteroError("No remembered local authorization. Run zotero_ingest.py authorize and choose Always Allow.")
@@ -196,6 +205,18 @@ class Client:
         result = self.call("upload_attachments", [payload])
         if result.get("failure") or not (result.get("success") or result.get("unchanged")):
             raise ZoteroError("Zotero did not confirm the attachment upload.")
+        if payload.get("contentType") == ZIP_MIME:
+            self.normalize_zip_mime(self.item(payload["key"]))
+
+    def normalize_zip_mime(self, item: dict[str, Any]) -> None:
+        data = item.get("data", item)
+        if data.get("contentType") == WINDOWS_ZIP_MIME:
+            self.call("update_item", {"key": data["key"], "version": data["version"],
+                                      "contentType": ZIP_MIME})
+            current = self.item(data["key"])
+            data = current.get("data", current)
+        if data.get("contentType") != ZIP_MIME:
+            raise ZoteroError("Zotero did not retain the requested ZIP MIME type.")
 
     def download(self, key: str, path: Path):
         path.write_bytes(self.call("file", key))
