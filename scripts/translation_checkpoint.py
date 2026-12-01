@@ -76,6 +76,14 @@ def is_preserved_formal_heading(unit: dict, text: str) -> bool:
     return has_notation
 
 
+def is_preserved_url_footnote(unit: dict, text: str) -> bool:
+    """A link-only note has no prose to translate; retain its exact protected form."""
+    return (unit.get("kind") == "footnote"
+            and text.strip() == str(unit.get("protected_text") or "").strip()
+            and bool(re.fullmatch(r"\s*(?:\d+[.)]?\s*)?https?://\S+\s*",
+                                  str(unit.get("source_text") or ""))))
+
+
 def validate_text(unit: dict, text: str) -> None:
     if not isinstance(text, str):
         raise ValueError(f"{unit['id']}: translated_text must be a string")
@@ -89,7 +97,8 @@ def validate_text(unit: dict, text: str) -> None:
             f"expected {expected}, got {actual}"
         )
     if (not HAN_RE.search(TOKEN_RE.sub("", text))
-            and not is_preserved_formal_heading(unit, text)):
+            and not is_preserved_formal_heading(unit, text)
+            and not is_preserved_url_footnote(unit, text)):
         raise ValueError(
             f"{unit['id']}: no Chinese prose; review formula-only source units "
             "instead of adding filler"

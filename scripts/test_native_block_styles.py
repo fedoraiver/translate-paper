@@ -26,7 +26,7 @@ class NativeBlockStyleTests(unittest.TestCase):
         self.assertEqual(rendered,
                          r'a scientific 3D source is all Lambert\ltjalchar"2019\relax{}s, '
                          r'it\ltjalchar"2019\relax{}s '
-                         + r"\(x_i\).")
+                         + r"\TPInlineBreak\(x_i\).")
 
     def test_protected_heading_number_keeps_source_heading_level(self):
         element = self.element("heading", 1, "5.1.1 Point source illumination")

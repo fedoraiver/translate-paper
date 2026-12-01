@@ -34,11 +34,15 @@ class ReviewedProofSquareTests(unittest.TestCase):
             document.save(path)
         return path
 
-    def write_review(self, status="manually_reviewed", tex=r"{\square}", stale=False):
+    def write_review(self, status="manually_reviewed", tex=r"{\square}", stale=False,
+                     source_text="", kind="inline"):
         self.review.write_text(json.dumps({
             "schema_version": 1,
             "source_sha256": "0" * 64 if stale else quick_validate.sha256(self.source),
-            "entries": {"[[Fproof]]": {"tex": tex, "review_status": status}},
+            "entries": {"[[Fproof]]": {
+                "tex": tex, "review_status": status,
+                "source_text": source_text, "kind": kind,
+            }},
         }), encoding="utf-8")
 
     def validate(self, output, review=True):
@@ -62,6 +66,38 @@ class ReviewedProofSquareTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 self.write_review(**fields)
                 self.assertEqual(self.validate(output)["status"], "fail")
+
+    def test_manually_reviewed_formula_can_include_source_proof_square(self):
+        output = self.output()
+        for kind in ("inline", "display"):
+            with self.subTest(kind=kind):
+                self.write_review(
+                    tex=r"\mathcal{L}.\qquad\mdlgwhtsquare",
+                    source_text="L. □", kind=kind,
+                )
+                report = self.validate(output)
+                self.assertEqual(report["status"], "pass", report)
+                self.assertEqual(report["metrics"]["reviewed_proof_squares"], 1)
+
+    def test_composite_formula_requires_matching_reviewed_source_squares(self):
+        output = self.output()
+        fields = {"tex": r"x.\mdlgwhtsquare", "source_text": "x. □"}
+        for invalid in (
+            {"status": "unresolved"}, {"status": "auto_validated"},
+            {"stale": True}, {"source_text": "x."},
+            {"source_text": "x. □□"},
+            {"tex": r"x.\mdlgwhtsquare\square"},
+            {"tex": r"x.\mdlgwhtsquareExtra"},
+        ):
+            with self.subTest(invalid=invalid):
+                self.write_review(**(fields | invalid))
+                self.assertEqual(self.validate(output)["status"], "fail")
+
+    def test_reviewed_composite_square_does_not_hide_extra_output_square(self):
+        self.write_review(tex=r"x.\square", source_text="x. □")
+        report = self.validate(self.output(squares=2))
+        self.assertEqual(report["status"], "fail")
+        self.assertEqual(report["metrics"]["reviewed_proof_squares"], 1)
 
     def test_one_reviewed_square_does_not_hide_an_extra_square(self):
         self.write_review()

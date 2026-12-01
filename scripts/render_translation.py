@@ -1019,11 +1019,13 @@ def boundary_page_segments(
         lane = pymupdf.Rect(left, 0.0, right, height)
         included: list[pymupdf.Rect] = []
         excluded: list[pymupdf.Rect] = []
+        suppressed: list[pymupdf.Rect] = []
         for element in page_elements:
-            if element.get("render_suppressed"):
-                continue
             rect = pymupdf.Rect(element["bbox"]) & lane
             if rect.is_empty:
+                continue
+            if element.get("render_suppressed"):
+                suppressed.append(rect)
                 continue
             collection = (
                 included if str(element["id"]) in original_ids else excluded
@@ -1051,7 +1053,15 @@ def boundary_page_segments(
                     f"Body and original tail overlap in source page "
                     f"{page_record['page']}, column {column + 1}; review boundaries."
                 )
-            top = max(body_end, original_start - 12.0) if excluded else 0.0
+            # An otherwise untouched column can begin with a suppressed running
+            # header. Start after that ink, while keeping regions owned by the
+            # retained tail intact.
+            preceding_ink = [rect.y1 for rect in suppressed if rect.y1 <= original_start]
+            if excluded or preceding_ink:
+                preceding_end = max(body_end, max(preceding_ink, default=0.0))
+                top = min(original_start, max(preceding_end + 1.0, original_start - 12.0))
+            else:
+                top = 0.0
             bottom = height
         segments.append(
             {
@@ -1074,40 +1084,46 @@ def boundary_page_segments(
             and float(item["bbox"][0]) < width / 2 < float(item["bbox"][2])
             for item in page_elements
         ):
-            # Import a spanning title as one form rather than splitting words
-            # at the gutter. Only join where no source element crosses the
-            # horizontal cut; a references paragraph may cross the tail cut.
+            # Keep a spanning original in one form. Unequal column crops can
+            # put the initial shared cut inside prose in the longer column;
+            # move it outward until every intersected element stays intact.
             cut = (
                 min(item["source_bbox"][3] for item in segments)
                 if role == "front-original"
                 else max(item["source_bbox"][1] for item in segments)
             )
-            if not any(
-                float(item["bbox"][1]) < cut < float(item["bbox"][3])
-                for item in page_elements
-            ):
-                common_bbox = (
-                    [0.0, 0.0, width, cut]
+            while crossing := [
+                item for item in page_elements
+                if not item.get("render_suppressed")
+                and float(item["bbox"][1]) < cut < float(item["bbox"][3])
+            ]:
+                cut = (
+                    min(float(item["bbox"][1]) for item in crossing)
                     if role == "front-original"
-                    else [0.0, cut, width, height]
+                    else max(float(item["bbox"][3]) for item in crossing)
                 )
-                common = {
-                    **first,
-                    "source_bbox": common_bbox,
-                    "target_left": 0.0,
-                    "target_top": common_bbox[1],
-                }
-                for segment in segments:
-                    if role == "front-original":
-                        segment["source_bbox"][1] = cut
-                        segment["target_top"] = cut
-                    else:
-                        segment["source_bbox"][3] = cut
-                segments = [common] + [
-                    item
-                    for item in segments
-                    if item["source_bbox"][3] > item["source_bbox"][1]
-                ]
+            common_bbox = (
+                [0.0, 0.0, width, cut]
+                if role == "front-original"
+                else [0.0, cut, width, height]
+            )
+            common = {
+                **first,
+                "source_bbox": common_bbox,
+                "target_left": 0.0,
+                "target_top": common_bbox[1],
+            }
+            for segment in segments:
+                if role == "front-original":
+                    segment["source_bbox"][1] = cut
+                    segment["target_top"] = cut
+                else:
+                    segment["source_bbox"][3] = cut
+            segments = [common] + [
+                item
+                for item in segments
+                if item["source_bbox"][3] > item["source_bbox"][1]
+            ]
     for element in page_elements:
         rect = pymupdf.Rect(element["bbox"])
         if (
@@ -1127,6 +1143,81 @@ def boundary_page_segments(
         if segment["source_bbox"] == [0.0, 0.0, width, height]:
             segment["mode"] = "full-page"
     return segments
+
+
+def interleaved_front_segments(
+    page_elements: list[dict[str, Any]],
+    original_ids: set[str],
+    page_record: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Preserve front metadata interrupted by body text in a source column."""
+    width, height = float(page_record["width"]), float(page_record["height"])
+    columns = 2 if int(page_record.get("columns") or 1) == 2 else 1
+    active = [item for item in page_elements if not item.get("render_suppressed")]
+    body = [item for item in active if str(item["id"]) not in original_ids]
+    cut = max(0.0, min((float(item["bbox"][1]) for item in body), default=height) - 8.0)
+    boxes: list[list[float]] = []
+    core = pymupdf.Rect(0.0, 0.0, width, height)
+    # An outer imprint can vertically span the front cut without touching
+    # either content column. Retain that margin in its own disjoint clip.
+    for item in active:
+        if str(item["id"]) not in original_ids:
+            continue
+        left, top, right, bottom = map(float, item["bbox"])
+        if not top < cut < bottom:
+            continue
+        others = [other["bbox"] for other in active if other is not item]
+        if not others:
+            continue
+        if right + 1.0 <= min(float(other[0]) for other in others):
+            core.x0 = right + 1.0
+            boxes.append([0.0, 0.0, core.x0, height])
+        elif left - 1.0 >= max(float(other[2]) for other in others):
+            core.x1 = left - 1.0
+            boxes.append([core.x1, 0.0, width, height])
+    active_core = [item for item in active if not (pymupdf.Rect(item["bbox"]) & core).is_empty]
+    while crossing := [item for item in active_core
+                       if float(item["bbox"][1]) < cut < float(item["bbox"][3])]:
+        cut = min(float(item["bbox"][1]) for item in crossing)
+    if cut > 0:
+        boxes.append([core.x0, 0.0, core.x1, cut])
+    for column in range(columns):
+        left, right = width * column / columns, width * (column + 1) / columns
+        lane = pymupdf.Rect(left, cut, right, height) & core
+        left, right = lane.x0, lane.x1
+        included = [pymupdf.Rect(item["bbox"]) & lane for item in active
+                    if str(item["id"]) in original_ids]
+        included = [rect for rect in included if not rect.is_empty]
+        excluded = sorted((pymupdf.Rect(item["bbox"]) & lane for item in body),
+                          key=lambda rect: rect.y0)
+        cursor = cut
+        gaps = []
+        for rect in excluded:
+            if rect.is_empty:
+                continue
+            if rect.y0 > cursor:
+                gaps.append((cursor, rect.y0))
+            cursor = max(cursor, rect.y1)
+        if cursor < height:
+            gaps.append((cursor, height))
+        for top, bottom in gaps:
+            members = [rect for rect in included if rect.y0 >= top - 0.1
+                       and rect.y1 <= bottom + 0.1]
+            if not members:
+                continue
+            start = min(min(rect.y0 for rect in members), top + 2.0)
+            end = max(max(rect.y1 for rect in members), bottom - 8.0)
+            boxes.append([left, start, right, end])
+    for item in active:
+        rect = pymupdf.Rect(item["bbox"])
+        if str(item["id"]) in original_ids:
+            if not any(pymupdf.Rect(box).contains(rect) for box in boxes):
+                raise ValueError(f"Original front unit {item['id']} has conflicting source geometry.")
+        elif any((pymupdf.Rect(box) & rect).get_area() > 0.1 for box in boxes):
+            raise ValueError(f"Original front crop intersects body unit {item['id']}.")
+    return [{"role": "front-original", "mode": "partial-page",
+             "source_page": int(page_record["page"]), "source_bbox": box,
+             "target_left": box[0], "target_top": box[1]} for box in boxes]
 
 
 def partition_translation_body(
@@ -1197,14 +1288,20 @@ def partition_translation_body(
             }
         )
     page_geometry(start_page)
-    front_segments.extend(
-        boundary_page_segments(
-            [item for item in ordered if int(item["page"]) == start_page],
-            {str(item["id"]) for item in ordered[:start_index]},
-            page_records[start_page],
-            "front-original",
-        )
-    )
+    interleaved_front_ids = {str(item["id"]) for item in body_elements
+                            if int(item["page"]) == start_page
+                            and item.get("kind") == "front-matter"
+                            and not item.get("translatable")
+                            and not item.get("render_suppressed")}
+    front_ids = {str(item["id"]) for item in ordered[:start_index]} | interleaved_front_ids
+    start_page_elements = [item for item in ordered if int(item["page"]) == start_page]
+    if interleaved_front_ids:
+        body_elements = [item for item in body_elements if str(item["id"]) not in interleaved_front_ids]
+        front_segments.extend(interleaved_front_segments(
+            start_page_elements, front_ids, page_records[start_page]))
+    else:
+        front_segments.extend(boundary_page_segments(
+            start_page_elements, front_ids, page_records[start_page], "front-original"))
 
     tail_segments: list[dict[str, Any]] = []
     if stop_element is not None:

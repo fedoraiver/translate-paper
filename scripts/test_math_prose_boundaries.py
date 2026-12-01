@@ -22,6 +22,20 @@ def span(text: str, style: str = "text", font: str = "Times-Roman", **kw):
 
 
 class MathProseBoundariesTests(unittest.TestCase):
+    def test_reviewed_footnote_marker_overrides_inaccurate_body_size(self):
+        for flags in (4, 5):
+            with self.subTest(flags=flags):
+                _, _, fragments, _ = prepare_paper.build_rich_protection(
+                    "Repository1 and x", [span("Repository", size=7.372),
+                                          span("1", size=7.372, flags=flags,
+                                               semantic_kind="footnote-marker"),
+                                          span(" and ", size=7.372),
+                                          span("x", size=7.372, semantic_kind="math")])
+                kinds = {(item["text"], item["kind"]) for item in fragments.values()}
+                self.assertIn(("1", "footnote-marker"), kinds)
+                self.assertIn(("x", "math"), kinds)
+                self.assertNotIn(("1", "math"), kinds)
+
     def test_reviewed_math_span_without_font_metrics(self):
         _, _, fragments, _ = prepare_paper.build_rich_protection(
             "x", [{"text": "x", "style": "math", "semantic_kind": "math", "line": 0}],
@@ -215,6 +229,17 @@ class MathProseBoundariesTests(unittest.TestCase):
         self.assertEqual([f["text"] for f in fragments.values()], ["[BCG+13,CFH+15]"])
         self.assertNotIn("BCG", protected)
 
+    def test_author_year_citations_with_printed_asterisk_and_diaeresis(self):
+        text = "See [KKLD23, HYC∗24] and [M¨21]."
+        _, _, fragments, _ = prepare_paper.build_rich_protection(text, [
+            span("See [KKLD23, HYC"), span("∗", "math", "CMSY7", size=7),
+            span("24] and [M"), span("¨", "text", "NimbusRomNo9L-Regu", size=7),
+            span("21]."),
+        ])
+        self.assertEqual([(f["kind"], f["text"]) for f in fragments.values()], [
+            ("citation", "[KKLD23, HYC∗24]"), ("citation", "[M¨21]"),
+        ])
+
     def test_map_codomain_interval_is_not_a_citation(self):
         text = "Given f : N → [0, 1] we proceed."
         _, _, fragments, _ = prepare_paper.build_rich_protection(text, [
@@ -251,8 +276,9 @@ class MathProseBoundariesTests(unittest.TestCase):
             span("x", "math", "CMMI10"),
             span("is a member)."),
         ])
-        self.assertEqual([f["text"] for f in fragments], ["x ∈X"])
-        self.assertIn("(i.e., x is a member).", protected)
+        self.assertEqual([f["text"] for f in fragments], ["x ∈X", "x"])
+        self.assertIn("(i.e., ", protected)
+        self.assertIn(" is a member).", protected)
 
     def test_by_phrase_does_not_capture_prose_parenthesis(self):
         text = "Reconstructed (by ECPi) witness."

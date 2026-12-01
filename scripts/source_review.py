@@ -25,6 +25,7 @@ SUPPORTED_OPERATIONS = {
     "replace_unit",
     "insert_unit",
     "group_visual",
+    "reorder_units",
 }
 TEXT_KINDS = {
     "abstract-heading",
@@ -356,6 +357,7 @@ def _apply_source_review_operations(
     suppressed_ids: set[str] = set()
     visual_member_ids: set[str] = set()
     visual_ids: set[str] = set()
+    reordered_pages: set[int] = set()
 
     def index_elements() -> dict[str, dict[str, Any]]:
         return {str(element["id"]): element for element in elements}
@@ -370,6 +372,31 @@ def _apply_source_review_operations(
             raise SourceReviewError(f"Operation {index}: flow_reviewed must be a boolean.")
         reason = _validate_reason(operation, index)
         by_id = index_elements()
+
+        if op == "reorder_units":
+            page = int(operation.get("page") or 0)
+            ids = [str(value) for value in operation.get("ids") or []]
+            positions = [i for i, element in enumerate(elements)
+                         if int(element["page"]) == page]
+            page_ids = {str(elements[i]["id"]) for i in positions}
+            if (page not in page_sizes or not positions or not ids
+                    or len(ids) != len(set(ids)) or set(ids) != page_ids):
+                raise SourceReviewError(
+                    f"Operation {index}: reorder_units requires a complete unique "
+                    f"permutation of source page {page}."
+                )
+            if page in reordered_pages:
+                raise SourceReviewError(
+                    f"Operation {index}: source page {page} is reordered more than once."
+                )
+            remaining = [element for element in elements if int(element["page"]) != page]
+            insertion = next((i for i, element in enumerate(remaining)
+                              if int(element["page"]) > page), len(remaining))
+            remaining[insertion:insertion] = [by_id[element_id] for element_id in ids]
+            elements[:] = remaining
+            reordered_pages.add(page)
+            affected.update(ids)
+            continue
 
         if op == "suppress_units":
             ids = [str(value) for value in operation.get("ids") or []]
@@ -773,7 +800,15 @@ def structured_source_issues(
             if markers and not element.get("source_review_reason") and (mixed or not (heading_emphasis or heading_size)):
                 add("heading_list_ambiguous", "Numbered/bulleted source text has no clear heading typography; review whether it is a list item.")
             continue
-        if flow_error or mixed or element.get("flow_review_required") or (markers and element.get("flow_role") != "list_item"):
+        reviewed_paragraph = (
+            element.get("flow_reviewed") is True
+            and element.get("flow_role") == "paragraph"
+        )
+        heuristic_ambiguity = (
+            mixed or element.get("flow_review_required")
+            or (markers and element.get("flow_role") != "list_item")
+        )
+        if flow_error or (heuristic_ambiguity and not reviewed_paragraph):
             add("flow_ambiguous", flow_error or element.get("flow_review_required") or (
                 "Source paragraph/list boundaries require splitting or explicit reviewed flow metadata."
             ))
@@ -796,14 +831,50 @@ def structured_source_issues(
             if significant and not coverage:
                 add("uncovered_math_span", "Significant source mathematics is outside protected fragments.", **details)
             compact = str(run.get("text") or "").strip()
+            protected_dot_accent = (
+                str(run.get("font") or "").rsplit("+", 1)[-1] == "txsys"
+                and compact == "Û"
+                and any(fragment.get("kind") == "math" and r"\dot{" in str(fragment.get("tex") or "")
+                        for fragment in coverage)
+            )
+            reviewed_math_role = (
+                run.get("semantic_role") in {"math-base", "math-accent"}
+                and any(fragment.get("kind") == "math" for fragment in coverage)
+            )
+            run_size = float(run.get("size") or 0)
+            size_script = body_size > 0 and 0 < run_size <= body_size * 0.82
+            flagged_script = bool(int(run.get("flags") or 0) & 1)
+            if (flagged_script and not size_script and body_size > 0
+                    and len(run.get("origin") or []) == 2
+                    and len(run.get("bbox") or []) == 4):
+                run_box = run.get("bbox") or [0, 0, 0, 0]
+                run_y = float((run.get("origin") or [0, 0])[1])
+                references = [part for part in located
+                              if part["_source_run_index"] != run["_source_run_index"]
+                              and float(part.get("size") or 0) >= body_size * 0.9
+                              and len(part.get("origin") or []) == 2
+                              and len(part.get("bbox") or []) == 4
+                              and abs(float((part.get("origin") or [0, 0])[1]) - run_y)
+                                  <= body_size * 1.1]
+                reference = min(references, default=None, key=lambda part: (
+                    max(0, float((part.get("bbox") or [0, 0, 0, 0])[0]) - run_box[2],
+                        run_box[0] - float((part.get("bbox") or [0, 0, 0, 0])[2])),
+                    abs(float((part.get("origin") or [0, 0])[1]) - run_y),
+                ))
+                if reference is not None:
+                    # PDF flags can mark ordinary baseline italic as a script.
+                    flagged_script = abs(float((reference.get("origin") or [0, 0])[1])
+                                         - run_y) > 0.4
             script = (run.get("semantic_kind") != "prose"
+                      and not protected_dot_accent
+                      and not reviewed_math_role
                       and bool(re.fullmatch(r"[\wΑ-ω\U0001d400-\U0001d7ff]+", compact))
-                      and (int(run.get("flags") or 0) & 1
-                           or (body_size > 0 and 0 < float(run.get("size") or 0) <= body_size * 0.82)))
+                      and (flagged_script or size_script))
             if script and not any(fragment.get("kind") in {"citation", "code", "footnote-marker", "list-marker"}
                                   for fragment in coverage):
                 has_base = any(fragment.get("kind") == "math"
-                               and any(float(part.get("size") or 0) > float(run.get("size") or 0) * 1.12
+                               and any(part.get("semantic_role") == "math-base"
+                                       or float(part.get("size") or 0) > float(run.get("size") or 0) * 1.12
                                        for part in fragment.get("runs") or [])
                                for fragment in coverage)
                 if not has_base:

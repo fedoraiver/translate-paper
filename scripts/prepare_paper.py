@@ -40,11 +40,11 @@ from typography import ZH_ACADEMIC_V1
 
 
 INTRO_RE = re.compile(
-    r"^\s*(?:\d+(?:\.\d+)*[.)]?\s+)?(?:introduction|引言)\b",
+    r"^\s*(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?(?:introduction|引言)\b",
     re.IGNORECASE,
 )
 CONCLUSION_RE = re.compile(
-    r"^\s*(?:\d+(?:\.\d+)*[.)]?\s+)?"
+    r"^\s*(?:(?:\d+(?:\.\d+)*|[IVXLCDM]+)[.)]?\s+)?"
     r"(?:conclusions?|concluding remarks?|discussion and conclusions?|结论)\b",
     re.IGNORECASE,
 )
@@ -78,16 +78,18 @@ MATH_CHARS = set(
     "=<>≤≥≈≠∑∏∫√∞λμµσβαγδθφψω±×÷∂∇"
     "+−-*/^·∈∉←→↔⊥∗◦"
 )
+AUTHOR_YEAR_CITATION_KEY = r"(?:[A-Za-z]{2,}[+∗]?|[A-Za-z]¨)\d{2,4}[a-z]?"
 CITATION_RE = re.compile(
     r"\[(?:\d{1,4}(?:\s*[-–,]\s*\d{1,4})*|"
-    r"[A-Za-z]{2,}\+?\d{2,4}[a-z]?(?:\s*,\s*[A-Za-z]{2,}\+?\d{2,4}[a-z]?)*)\]"
+    rf"{AUTHOR_YEAR_CITATION_KEY}(?:\s*,\s*{AUTHOR_YEAR_CITATION_KEY})*)\]"
 )
 RICH_TOKEN_RE = re.compile(
     r"\[\[(?:[BIE][A-Za-z0-9_]*_(?:OPEN|CLOSE)|"
     r"F[A-Za-z0-9_]+|BR|PAR)\]\]"
 )
 MATH_FONT_RE = re.compile(
-    r"(?:^|[-+])(CMMI|CMSY|CMEX|MSAM|MSBM)|MATH|SYMBOL",
+    r"(?:^|[-+])(CMMI|CMSY|CMEX|MSAM|MSBM)|MATH|SYMBOL|"
+    r"(?:^|\+)(?:LinLibertine(?:TZ|ZI|I[57]?)|rtx(?:r|mi)|tx(?:sy[sbc]|exs))$",
     re.IGNORECASE,
 )
 MONOSPACE_FONT_RE = re.compile(
@@ -111,7 +113,7 @@ PROTECTED_RE = re.compile(
 VISUAL_LABEL_RE = re.compile(
     r"(?:(?:\b(?P<latin_kind>figure|fig\.?|table|algorithm|listing))|"
     r"(?P<cjk_kind>图|表|算法))\s*"
-    r"(?P<number>[A-Z]?\d+(?:[.\-]\d+)*)",
+    r"(?P<number>[A-Z]?\d+(?:[.\-]\d+)*|[IVXLCDM]+\b)",
     re.IGNORECASE,
 )
 FOOTNOTE_PREFIX_RE = re.compile(r"^\s*(?P<number>\d{1,2}|[*⋆†‡])(?=\s|\D)")
@@ -727,10 +729,48 @@ def escape_literal_math_braces(value: str) -> str:
     return re.sub(r"(?<!\\)([{}])", lambda match: "\\" + match.group(), value)
 
 
+UPRIGHT_MATH_FUNCTIONS = {
+    name: "\\" + name for name in
+    ("log", "ln", "exp", "sin", "cos", "tan", "min", "max", "det", "gcd", "Pr")
+}
+UPRIGHT_MATH_FUNCTIONS.update({
+    name: rf"\operatorname{{{name}}}" for name in ("vol", "Var", "poly", "diag", "rank")
+})
+
+
 def math_run_tex(run: dict[str, Any]) -> str:
     """Decode the source font's glyph slots into portable TeX."""
     value = str(run.get("text") or "")
-    font = str(run.get("font") or "")
+    font = str(run.get("font") or "").rsplit("+", 1)[-1]
+    if font == "LinLibertineTZ" and value.strip():
+        return rf"\mathbf{{{value.strip()}}}"
+    if font == "LinLibertineZI" and value.strip():
+        return rf"\boldsymbol{{{value.strip()}}}"
+    if re.fullmatch(r"LMMathSymbols\d+-Regular", font):
+        return "".join(r"\setminus " if character == "\\" else
+                       rf"\mathcal{{{character}}}"
+                       if character.isascii() and character.isupper()
+                       else escape_literal_math_braces(character) for character in value)
+    if re.fullmatch(r"LMRoman\d+-Regular", font) and value in UPRIGHT_MATH_FUNCTIONS:
+        return UPRIGHT_MATH_FUNCTIONS[value] + " "
+    if re.fullmatch(r"LMRoman\d+-Bold", font) and re.fullmatch(r"[A-Za-z0-9]+", value):
+        return rf"\mathbf{{{value}}}"
+    if re.fullmatch(r"LMSans\d+-Regular", font) and re.fullmatch(r"[A-Za-z0-9]+", value):
+        return rf"\mathsf{{{value}}}"
+    if font == "txsyb":
+        return "".join(rf"\mathbb{{{c}}}" if c.isascii() and c.isupper()
+                       else c for c in value)
+    if font == "txsys":
+        # The Type1 symbol encoding uses Latin slots for calligraphic capitals
+        # and U+00DB for dotaccent; these are not literal source characters.
+        return "".join(r"\dotmark{}" if c == "Û" else
+                       rf"\mathcal{{{c}}}" if c.isascii() and c.isupper() else
+                       escape_literal_math_braces(c) for c in value)
+    if font == "txexs":
+        return "".join({"\r": r"\Vert ", "Í": r"\sum "}.get(c, c)
+                       for c in value)
+    if font == "LinLibertineT" and value.strip() == "ˆ":
+        return r"\widehatmark{}"
     if (
         re.fullmatch(r"(?:NewCM|LatinModern|STIXTwo|Cambria)Math(?:-(?:Book|Regular))?", font)
         and not int(run.get("flags") or 0) & 2
@@ -837,8 +877,8 @@ def normalize_math_tex(tex: str) -> str:
         "β": r"\beta ",
         "γ": r"\gamma ",
         "δ": r"\delta ",
-        "ε": r"\epsilon ",
-        "ϵ": r"\varepsilon ",
+        "ε": r"\varepsilon ",
+        "ϵ": r"\epsilon ",
         "ζ": r"\zeta ",
         "η": r"\eta ",
         "θ": r"\theta ",
@@ -859,8 +899,8 @@ def normalize_math_tex(tex: str) -> str:
         "ς": r"\varsigma ",
         "τ": r"\tau ",
         "υ": r"\upsilon ",
-        "φ": r"\phi ",
-        "ϕ": r"\varphi ",
+        "φ": r"\varphi ",
+        "ϕ": r"\phi ",
         "χ": r"\chi ",
         "ψ": r"\psi ",
         "ω": r"\omega ",
@@ -904,6 +944,14 @@ def normalize_math_tex(tex: str) -> str:
         r"\\hat{\1}",
         tex,
     )
+    tex = re.sub(
+        r"\\dotmark\{\}\s*(\\(?:mathbf|boldsymbol)\{[^{}]+\}|[A-Za-z])",
+        r"\\dot{\1}", tex,
+    )
+    tex = re.sub(
+        r"\\widehatmark\{\}\s*(\\(?:mathbf|boldsymbol)\{[^{}]+\})",
+        r"\\hat{\1}", tex,
+    )
     tex = re.sub(r"(\\[A-Za-z]+) (?=[}\]])", r"\1", tex)
     return re.sub(r"[ \t]+", " ", tex).strip()
 
@@ -927,7 +975,9 @@ def math_markup(
     html_parts: list[str] = []
     markdown_parts: list[str] = []
     cursor = start
-    for run in runs:
+    index = 0
+    while index < len(runs):
+        run = runs[index]
         run_start = int(run.get("start", cursor or 0))
         run_end = int(run.get("end", run_start))
         if source_text is not None and cursor is not None and run_start > cursor:
@@ -949,12 +999,26 @@ def math_markup(
         size = float(run.get("size") or 0.0)
         origin_y = float((run.get("origin") or [0.0, baseline])[1])
         script = size > 0 and dominant_size > 0 and size <= dominant_size * 0.82
-        if script and origin_y > baseline + 0.4:
-            html_parts.append(f"<sub>{escaped}</sub>")
-            markdown_parts.append(f"_{{{tex_value}}}")
-        elif script and origin_y < baseline - 0.4:
-            html_parts.append(f"<sup>{escaped}</sup>")
-            markdown_parts.append(f"^{{{tex_value}}}")
+        script_side = (1 if origin_y > baseline + 0.4 else
+                       -1 if origin_y < baseline - 0.4 else 0) if script else 0
+        if script_side:
+            stop = index + 1
+            while stop < len(runs):
+                next_run = runs[stop]
+                next_size = float(next_run.get("size") or 0)
+                next_y = float((next_run.get("origin") or [0, baseline])[1])
+                if not (0 < next_size <= dominant_size * 0.82
+                        and (next_y - baseline) * script_side > 0.4):
+                    break
+                stop += 1
+            script_end = int(runs[stop - 1].get("end", run_end))
+            script_html, script_markdown = math_markup(
+                runs[index:stop], source_text, run_start, script_end)
+            tag, marker = ("sub", "_") if script_side > 0 else ("sup", "^")
+            html_parts.append(f"<{tag}>{script_html}</{tag}>")
+            markdown_parts.append(marker + "{" + script_markdown[1:-1] + "}")
+            run_end = script_end
+            index = stop - 1
         elif run.get("style") == "math" and re.search(r"[A-Za-zΑ-ω]", value):
             html_parts.append(f"<i class=\"math-var\">{escaped}</i>")
             markdown_parts.append(tex_value)
@@ -963,6 +1027,7 @@ def math_markup(
             markdown_parts.append(tex_value)
         if cursor is not None:
             cursor = max(cursor, run_end)
+        index += 1
     if (
         source_text is not None
         and cursor is not None
@@ -1008,6 +1073,17 @@ def math_render_strategy(runs: list[dict[str, Any]], markdown: str) -> str:
         0 < float(run.get("size") or 0.0) < dominant * 0.64 for run in runs
     ):
         return "source-vector"
+    for previous, run in zip(runs, runs[1:]):
+        size = max(float(previous.get("size") or 0), float(run.get("size") or 0))
+        smaller_size = min(float(previous.get("size") or 0), float(run.get("size") or 0))
+        previous_box = previous.get("bbox") or [0, 0, 0, 0]
+        box = run.get("bbox") or [0, 0, 0, 0]
+        baseline_gap = abs(float((previous.get("origin") or [0, 0])[1])
+                           - float((run.get("origin") or [0, 0])[1]))
+        if (size > 0 and smaller_size >= size * 0.9 and baseline_gap > 0.4
+                and min(previous_box[2], box[2]) > max(previous_box[0], box[0])):
+            # Stacked numerator/denominator spans need reviewed fraction TeX.
+            return "source-vector"
     return "tex-vector"
 
 
@@ -1028,7 +1104,12 @@ def looks_like_math_run(run: dict[str, Any]) -> bool:
     # or "(by". Punctuation does not turn these short prose words into math.
     if re.search(r"\b(?:i\s*\.\s*e|e\s*\.\s*g)\s*\.", value, re.IGNORECASE):
         return False
-    if re.search(r"\b(?:an|as|at|by|in|is|of|on|or|to)\b", value):
+    if re.search(r"\b(?:an|as|at|by|in|is|of|on|or|to)\b", value, re.IGNORECASE):
+        return False
+    # A text-font number is an invariant value, not evidence of mathematics.
+    # Keep it eligible below as an adjacent script, but do not seed formulas
+    # from citation years, frame counts, or ordinary decimal quantities.
+    if re.fullmatch(r"[\d\s.,;:)\]]+", value):
         return False
     if re.search(r"(?:^|[\s(])a(?:\s+(?=\d)|\s*$)", value):
         return False
@@ -1040,11 +1121,12 @@ def looks_like_math_run(run: dict[str, Any]) -> bool:
     # TeX's upright Greek capitals (for example a Lambda accumulator base)
     # live in CMR, unlike italic variables. They still belong to adjacent
     # mathematical subscripts and must participate in the same fragment.
-    if re.fullmatch(r"CMR\d+", str(run.get("font") or "")) and re.fullmatch(
+    if re.fullmatch(r"(?:CMR\d+|LMRoman\d+-Regular)",
+                    str(run.get("font") or "").rsplit("+", 1)[-1]) and re.fullmatch(
         r"[Α-Ωα-ω]+", value
     ):
         return True
-    if not re.search(r"[=<>≤≥≈≠+\-*/^√∑∏∫(){}\[\]0-9]", value):
+    if not re.search(r"[=<>≤≥≈≠+\-*/^√∑∏∫(){}\[\]]", value):
         return False
     prose_words = [
         word
@@ -1092,6 +1174,28 @@ def build_rich_protection(
 ) -> tuple[str, dict[str, str], dict[str, dict[str, Any]], dict[str, str]]:
     """Protect exact values plus source typography using controlled tokens."""
     located = locate_span_runs(source_text, span_runs or [])
+    split_located: list[dict[str, Any]] = []
+    for index, run in enumerate(located):
+        value = str(run.get("text") or "")
+        suffix = re.search(r"(?<!\w)\d+(?:\.\d+)?$", value)
+        following = located[index + 1] if index + 1 < len(located) else None
+        if (suffix and suffix.start() > 0 and following is not None
+                and run.get("semantic_kind") not in {"prose", "footnote-marker"}
+                and not is_code_run(run)
+                and int(run["end"]) == int(following["start"])
+                and following.get("semantic_kind") not in {"prose", "footnote-marker"}
+                and (following.get("style") == "math" or looks_like_math_run(following)
+                     or re.fullmatch(r"[\dΑ-ω()±+−-]+", str(following.get("text") or "").strip()))
+                and 0 < float(following.get("size") or 0) <= float(run.get("size") or 0) * 0.82
+                and abs(float((following.get("origin") or [0, 0])[1])
+                        - float((run.get("origin") or [0, 0])[1])) > 0.4):
+            # Keep the source span's enclosing geometry when no per-character
+            # boxes are available; only the exact textual suffix becomes math.
+            boundary = int(run["start"]) + suffix.start()
+            split_located.append({**run, "text": value[:suffix.start()], "end": boundary})
+            run = {**run, "text": suffix.group(), "start": boundary}
+        split_located.append(run)
+    located = split_located
     positive_sizes = [float(run.get("size") or 0.0) for run in located
                       if float(run.get("size") or 0.0) > 0]
     body_size = statistics.median(positive_sizes) if positive_sizes else 0.0
@@ -1104,6 +1208,13 @@ def build_rich_protection(
                            "end": marker_start + len(source_marker),
                            "kind": "list-marker", "text": source_marker, "runs": []})
     for run in located:
+        if run.get("semantic_kind") == "footnote-marker":
+            start, end = int(run["start"]), int(run["end"])
+            if not re.fullmatch(r"(?:\d+|[⋆*†‡])", source_text[start:end].strip()):
+                raise ValueError("Reviewed footnote-marker must be a number or note symbol.")
+            atomic.append({"start": start, "end": end, "kind": "footnote-marker",
+                           "text": source_text[start:end], "runs": [run]})
+            continue
         if not is_code_run(run):
             continue
         start, end = int(run["start"]), int(run["end"])
@@ -1151,7 +1262,7 @@ def build_rich_protection(
         run
         for run in located
         if not is_code_run(run)
-        and run.get("semantic_kind") != "prose"
+        and run.get("semantic_kind") not in {"prose", "footnote-marker"}
         and not (
             LIST_MARKER_RE.fullmatch(str(run.get("text") or "").strip())
             and not source_text[: int(run["start"])].rsplit("\n", 1)[-1].strip()
@@ -1163,7 +1274,8 @@ def build_rich_protection(
             and re.match(r"\s*\n\s*[A-Za-z]{2,}\b", source_text[int(run["end"]):])
         )
         and (
-            run.get("style") == "math"
+            run.get("semantic_kind") == "math"
+            or run.get("style") == "math"
             or looks_like_math_run(run)
             or (
                 body_size > 0
@@ -1172,14 +1284,55 @@ def build_rich_protection(
             )
         )
     ]
+    for index, run in enumerate(located):
+        if (str(run.get("text") or "").strip() != "ˆ"
+                or run.get("semantic_kind") == "prose"
+                or str(run.get("font") or "").rsplit("+", 1)[-1] != "LinLibertineT"):
+            continue
+        # A floating text-font accent is a separate PDF span. Join it only
+        # when its glyph overlaps the adjacent mathematical base on this line.
+        if index + 1 >= len(located):
+            continue
+        base = located[index + 1]
+        gap = source_text[int(run["end"]):int(base["start"])]
+        accent_box = pymupdf.Rect(run.get("bbox") or [0, 0, 0, 0])
+        base_box = pymupdf.Rect(base.get("bbox") or [0, 0, 0, 0])
+        if (base in math_runs and run.get("line") == base.get("line")
+                and not gap.strip() and int(base["start"]) >= int(run["end"])
+                and accent_box.width > 0 and base_box.width > 0
+                and min(accent_box.x1, base_box.x1) > max(accent_box.x0, base_box.x0)
+                and abs(float((run.get("origin") or [0, 0])[1])
+                        - float((base.get("origin") or [0, 0])[1])) <= float(base.get("size") or 0) * 0.5):
+            math_runs.append(run)
+    # Upright numbers and operators do not seed mathematics on their own, but
+    # they belong to a neighboring seeded atom (for example 2^{tau n} or log_2).
+    seed_starts = {int(run["start"]) for run in math_runs}
+    candidates = [run for run in located if int(run["start"]) in seed_starts or (
+        run.get("semantic_kind") not in {"prose", "footnote-marker"}
+        and not is_code_run(run)
+        and ((re.fullmatch(r"[\d\s()+\-−*/^{}\[\].]+", str(run.get("text") or ""))
+              and (re.search(r"\d", str(run.get("text") or ""))
+                   or str(run.get("text") or "").strip() in {"(", ")", "[", "]", "{", "}"}))
+             or (str(run.get("text") or "").strip() in UPRIGHT_MATH_FUNCTIONS
+                 and (str(run.get("text") or "").strip() != "rank"
+                      or re.match(r"\s*\(", source_text[int(run["end"]):]))))
+    )]
     groups: list[list[dict[str, Any]]] = []
-    for run in math_runs:
+    for run in candidates:
         if not groups:
             groups.append([run])
             continue
         previous = groups[-1][-1]
         gap = source_text[int(previous["end"]) : int(run["start"])]
         same_line = int(previous.get("line", -1)) == int(run.get("line", -2))
+        previous_origin = previous.get("origin") or [0, 0]
+        origin = run.get("origin") or [0, 0]
+        size = max(float(previous.get("size") or 0), float(run.get("size") or 0))
+        # PDF line IDs can split a stacked fraction or a script from the same
+        # physical text row. Geometry permits that split without joining a wrap.
+        same_line = same_line or (size > 0
+            and abs(float(origin[1]) - float(previous_origin[1])) <= size * 1.1
+            and float(origin[0]) >= float(previous_origin[0]) - size * 0.2)
         monotonic = int(run["start"]) >= int(previous["end"])
         if (
             monotonic
@@ -1191,6 +1344,16 @@ def build_rich_protection(
         else:
             groups.append([run])
     for group in groups:
+        while (group and int(group[-1]["start"]) not in seed_starts
+               and str(group[-1].get("text") or "").strip() in {")", "]", "}"}):
+            text = source_text[int(group[0]["start"]):int(group[-1]["end"])]
+            closing = str(group[-1]["text"]).strip()
+            opening = {")": "(", "]": "[", "}": "{"}[closing]
+            if text.count(closing) <= text.count(opening):
+                break
+            group.pop()
+        if not any(int(run["start"]) in seed_starts for run in group):
+            continue
         start = int(group[0]["start"])
         end = int(group[-1]["end"])
         start, end = expand_math_fragment_bounds(source_text, start, end)
@@ -1205,7 +1368,10 @@ def build_rich_protection(
         if (
             re.fullmatch(r"[A-Za-zΑ-ω][,.;:]?", compact_fragment)
             and not decorated_singleton
+            and not any(run.get("style") == "math" for run in group)
             and not any(run.get("semantic_kind") == "math" for run in group)
+            and not any(re.fullmatch(r"(?:[A-Z]{6}\+)?LinLibertine(?:I[57]?|TZ|ZI)",
+                                     str(run.get("font") or "")) for run in group)
         ):
             following = source_text[end : end + 1]
             if not (
@@ -2313,7 +2479,11 @@ def apply_reviewed_boundary(
             in {"heading", "body", "front-matter", "footnote"}
         )
         if element_id in include_ids:
-            translatable = True
+            translatable = (
+                element.get("render_mode") == "text"
+                and element.get("kind")
+                in {"heading", "body", "front-matter", "footnote"}
+            )
         if element_id in exclude_ids or element.get("render_suppressed"):
             translatable = False
         element["translatable"] = translatable
@@ -2727,15 +2897,20 @@ def _source_content_width(
     elements: list[dict[str, Any]],
 ) -> float:
     page_number = int(page_record["page"])
-    widths = [
-        pymupdf.Rect(element["bbox"]).width
+    boxes = [
+        pymupdf.Rect(element["bbox"])
         for element in elements
         if int(element["page"]) == page_number
+        and not element.get("render_suppressed")
         and element.get("render_mode") == "text"
         and element.get("kind") in {"body", "heading", "caption"}
         and pymupdf.Rect(element["bbox"]).width > 0
     ]
-    return max(widths) if widths else float(page_record["width"]) * 0.86
+    if not boxes:
+        return float(page_record["width"]) * 0.86
+    # On a multi-column page the source content includes both columns and
+    # their gutter; a single block's width would enlarge one-column visuals.
+    return max(box.x1 for box in boxes) - min(box.x0 for box in boxes)
 
 
 def build_visual_layout(
@@ -3060,13 +3235,6 @@ def main() -> int:
                 all_elements, boundary, source_hash_before
             )
             json_dump(review_path, review)
-        elif review.get("reviewed") is True:
-            try:
-                boundary = apply_reviewed_boundary(
-                    all_elements, review, source_hash_before
-                )
-            except ValueError as error:
-                raise SystemExit(f"Invalid boundary review: {error}") from error
     else:
         review_path.parent.mkdir(parents=True, exist_ok=True)
         review = make_boundary_review(all_elements, boundary, source_hash_before)
@@ -3093,6 +3261,13 @@ def main() -> int:
         )
     except source_review.SourceReviewError as error:
         raise SystemExit(f"Invalid source review: {error}") from error
+    if review.get("reviewed") is True:
+        try:
+            boundary = apply_reviewed_boundary(
+                all_elements, review, source_hash_before
+            )
+        except ValueError as error:
+            raise SystemExit(f"Invalid boundary review: {error}") from error
     math_review_path = work_dir / "math-review.json"
     existing_math_review: dict[str, Any] | None = None
     if math_review_path.exists():

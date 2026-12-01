@@ -284,5 +284,58 @@ class NativeClipLayoutTests(unittest.TestCase):
         self.assertEqual(native_latex.footnote_body_without_number(node), node["text"])
 
 
+
+    def test_plain_footnote_label_attached_to_prose_is_removed_once(self):
+        for number, body in [("1", "降低位宽会降低精度。"),
+                             ("5", "For example, the output stays unchanged."),
+                             ("17", "我们希望保护隐私。")]:
+            with self.subTest(number=number):
+                element = {"footnote_number": number, "anchor_id": "body",
+                           "inline_fragments": {}, "style_tokens": {}}
+                node = {"id": "note", "element": element,
+                        "text": number + body}
+                self.assertEqual(native_latex.footnote_body_without_number(node), body)
+                self.assertEqual(node["text"], number + body)
+
+    def test_restored_split_prefix_gets_one_native_footnote_label(self):
+        marker = "[[Fbody_note]]"
+        body = {"id": "body", "order": 1, "page": 1,
+                "bbox": [50, 60, 550, 100], "kind": "body",
+                "render_mode": "text", "translatable": True,
+                "source_text": "Claim.17", "section": "Results",
+                "inline_fragments": {marker: {"kind": "footnote-marker",
+                    "text": "17", "footnote_id": "note"}}, "style_tokens": {}}
+        note = {"id": "note", "order": 2, "page": 1,
+                "bbox": [50, 700, 550, 740], "kind": "footnote",
+                "render_mode": "text", "translatable": True,
+                "source_text": "17Source note.", "section": "Results",
+                "footnote_number": "17", "anchor_id": "body",
+                "protected_tokens": {"[[P0001]]": "1"},
+                "inline_fragments": {}, "style_tokens": {}}
+        authority = "[[P0001]]7中文正文包含17和3，均应保留。"
+        restored = render_translation.restore_tokens(note, authority)
+        self.assertTrue(restored.startswith("17中文"))
+        nodes = render_translation.build_flow_nodes(
+            [body, note], {"body": "论断" + marker + "。", "note": restored})
+        with tempfile.TemporaryDirectory() as directory, pymupdf.open() as source:
+            source.new_page(width=612, height=792)
+            tex, _, _ = native_latex.build_body_tex(
+                nodes, {}, ZH_ACADEMIC_V1, source, Path(directory))
+        expected = (r"\footnote[17]{\fontsize{8.5pt}{11pt}\selectfont "
+                    + "中文正文包含17和3，均应保留。}")
+        self.assertIn(expected, tex)
+        self.assertEqual(tex.count(r"\footnote[17]"), 1)
+        self.assertEqual(authority, "[[P0001]]7中文正文包含17和3，均应保留。")
+        self.assertEqual(note["protected_tokens"], {"[[P0001]]": "1"})
+
+    def test_plain_footnote_keeps_a_different_or_longer_leading_number(self):
+        for number, text in [("2", "3条数据。"), ("17", "170条数据。")]:
+            with self.subTest(number=number):
+                element = {"footnote_number": number, "anchor_id": "body",
+                           "inline_fragments": {}, "style_tokens": {}}
+                node = {"id": "note", "element": element, "text": text}
+                self.assertEqual(native_latex.footnote_body_without_number(node), text)
+
+
 if __name__ == "__main__":
     unittest.main()

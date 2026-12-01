@@ -30,7 +30,7 @@ import pymupdf
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
 from display_plan import select_body_units
 from typography import ZH_ACADEMIC_V1
-from translation_checkpoint import is_preserved_formal_heading
+from translation_checkpoint import is_preserved_formal_heading, is_preserved_url_footnote
 from quick_validate import (
     reviewed_proof_square_count, source_contains_glyph, suspicious_glyphs,
 )
@@ -340,6 +340,128 @@ def missing_invariant_ids(
     return missing
 
 
+def _reviewed_native_prose_components(
+    unit: dict[str, Any], blocks: list[dict[str, Any]],
+) -> list[pymupdf.Rect] | None:
+    """Identify a unique complete cover by native blocks, never reviewed union spans."""
+    runs = [run for run in unit.get("span_runs") or []
+            if str(run.get("text") or "").strip()]
+    if not unit.get("flow_reviewed") or not runs or any(
+        run.get("semantic_kind") not in {"prose", "math"} for run in runs
+    ):
+        return None
+    if normalize_text("".join(str(run.get("text") or "") for run in runs)) != normalize_text(
+        str(unit.get("source_text") or "")
+    ):
+        return None
+
+    def words(value: str) -> tuple[str, ...]:
+        value = value.replace("\u00ad", "")
+        value = re.sub(r"(?<=[A-Za-z])-\s+(?=[a-z])", "", value)
+        return tuple(word.casefold() for word in re.findall(r"[^\W_]+", value))
+
+    prose = [run for run in runs if run.get("semantic_kind") == "prose"]
+    expected = words(" ".join(str(run.get("text") or "") for run in prose))
+    fonts = {str(run.get("font") or "").rsplit("+", 1)[-1] for run in prose}
+    sizes = [float(run.get("size") or 0) for run in prose if float(run.get("size") or 0) > 0]
+    if not expected or not fonts or not sizes:
+        return None
+    minimum_size = statistics.median(sizes) * 0.82
+    bounds = pymupdf.Rect(unit.get("bbox") or [])
+    padded = bounds + (-0.75, -0.75, 0.75, 0.75)
+    candidates: dict[int, list[tuple[int, int]]] = {}
+    for index, block in enumerate(blocks):
+        if block.get("type") != 0 or not padded.contains(pymupdf.Rect(block["bbox"])):
+            continue
+        lines = []
+        for line in block.get("lines", []):
+            parts = []
+            for span in line.get("spans", []):
+                if (str(span.get("font") or "").rsplit("+", 1)[-1] in fonts
+                        and float(span.get("size") or 0) >= minimum_size):
+                    parts.append(str(span.get("text") or ""))
+            lines.append("".join(parts))
+        actual = words("\n".join(lines))
+        if not actual:
+            continue
+        for start in range(len(expected) - len(actual) + 1):
+            end = start + len(actual)
+            if expected[start:end] == actual:
+                candidates.setdefault(start, []).append((end, index))
+
+    covers: list[tuple[int, ...]] = []
+
+    def column_components(selected: tuple[int, ...]) -> list[pymupdf.Rect] | None:
+        components: list[pymupdf.Rect] = []
+        pending = set(selected)
+        gap_limit = statistics.median(sizes) * 0.6
+        while pending:
+            members = {pending.pop()}
+            changed = True
+            while changed:
+                changed = False
+                for index in list(pending):
+                    box = pymupdf.Rect(blocks[index]["bbox"])
+                    for member in members:
+                        other = pymupdf.Rect(blocks[member]["bbox"])
+                        horizontal = min(box.x1, other.x1) - max(box.x0, other.x0)
+                        vertical_gap = max(0, box.y0 - other.y1, other.y0 - box.y1)
+                        if horizontal > 0 and vertical_gap <= gap_limit:
+                            members.add(index)
+                            pending.remove(index)
+                            changed = True
+                            break
+            envelope = pymupdf.Rect(blocks[next(iter(members))]["bbox"])
+            for member in members:
+                envelope |= pymupdf.Rect(blocks[member]["bbox"])
+            components.append(envelope)
+        # A paragraph may continue in another column. Disjoint pieces in the
+        # same column are not evidence for skipping unrelated native prose.
+        if any(min(left.x1, right.x1) - max(left.x0, right.x0) > 0
+               for index, left in enumerate(components)
+               for right in components[index + 1:]):
+            return None
+        return components
+
+    def cover(position: int, selected: tuple[int, ...]) -> None:
+        if len(covers) > 1:
+            return
+        if position == len(expected):
+            if column_components(selected) is not None:
+                covers.append(selected)
+            return
+        for end, index in candidates.get(position, []):
+            if index not in selected:
+                cover(end, selected + (index,))
+
+    cover(0, ())
+    if len(covers) != 1:
+        return None
+    components = column_components(covers[0])
+    assert components is not None
+    components.sort(key=lambda rectangle: rectangle.x0)
+    glyph_pad = statistics.median(sizes)
+    bands = []
+    for index, component in enumerate(components):
+        # Keep the inter-column gap in both bands: a short prose component's
+        # right edge is not evidence that its mathematical continuation ends.
+        left = bounds.x0 if index == 0 else components[index - 1].x1
+        right = (bounds.x1 if index == len(components) - 1
+                 else components[index + 1].x0)
+        bands.append(pymupdf.Rect(left, component.y0 - glyph_pad,
+                                  right, component.y1 + glyph_pad) & padded)
+    # An inline mathematical atom may be a separate native block beside a
+    # short prose span. Preserve every native span across its source-column
+    # band, including symbols that do not overlap the prose block rectangle.
+    return [pymupdf.Rect(span["bbox"])
+            for block in blocks if block.get("type") == 0
+            for line in block.get("lines", [])
+            for span in line.get("spans", [])
+            if str(span.get("text") or "").strip()
+            and any((pymupdf.Rect(span["bbox"]) & band).get_area() > 0
+                    for band in bands)] or None
+
+
 def _source_prose_span_boxes(
     unit: dict[str, Any], blocks: list[dict[str, Any]],
 ) -> list[pymupdf.Rect] | None:
@@ -364,7 +486,7 @@ def _source_prose_span_boxes(
         if normalize_text(block_text) == text:
             matches.append(block)
     if len(matches) != 1:
-        return None
+        return _reviewed_native_prose_components(unit, blocks)
     boxes = [pymupdf.Rect(span["bbox"])
              for line in matches[0].get("lines", [])
              for span in line.get("spans", [])
@@ -383,8 +505,9 @@ def validate_source_clip_envelopes(
     counted as independently rendered objects. A union of two source clips,
     however, must not swallow active units between them or in another column.
     A wrapped paragraph's rectangle also contains empty space next to its text.
-    When its complete source block is identified by text and geometry, check
-    the actual spans; otherwise retain the conservative rectangle check.
+    When a complete source block or unique complete reviewed component cover
+    is identified from native text and geometry, check the actual spans;
+    otherwise retain the conservative rectangle check.
     """
     errors: list[str] = []
     checked = 0
@@ -695,7 +818,9 @@ def validate_code_preservation(
             if (source_clip_text is not None
                     and source_text != re.sub(r"\s+", "", source_clip_text)):
                 unit_errors.append(f"{unit_id}: reviewed code text differs from its actual source clip.")
-            if not source_text or source_text not in re.sub(r"\s+", "", actual_text):
+            expected_output_text = (re.sub(r"\s+", "", source_clip_text)
+                                    if source_clip_text is not None else source_text)
+            if not expected_output_text or expected_output_text not in re.sub(r"\s+", "", actual_text):
                 unit_errors.append(f"{unit_id}: code text is missing or changed in its output clip.")
         record["status"] = "fail" if unit_errors else "pass"
         if evidence is not None:
@@ -1677,8 +1802,16 @@ def validate_boundary_layout(
             )
         else:
             body_units = ordered[start:stop]
+            interleaved_front = [item for item in body_units
+                                 if int(item["page"]) == int(ordered[start]["page"])
+                                 and item.get("kind") == "front-matter"
+                                 and not item.get("translatable")
+                                 and not item.get("render_suppressed")]
+            front_ids = {str(item["id"]) for item in interleaved_front}
+            body_units = [item for item in body_units if str(item["id"]) not in front_ids]
             original_units = [
                 (item, "front-original") for item in ordered[:start]
+            ] + [(item, "front-original") for item in interleaved_front
             ] + [(item, "tail-original") for item in ordered[stop:]]
 
     source_regions: dict[tuple[int, str], list[pymupdf.Rect]] = {}
@@ -2098,7 +2231,8 @@ def main() -> int:
             errors.append(f"{unit['id']}: long body unit has no Chinese text")
         if normalize_text(translated_text) == normalize_text(
             unit.get("protected_text", "")
-        ) and not is_preserved_formal_heading(unit, translated_text):
+        ) and not (is_preserved_formal_heading(unit, translated_text)
+                   or is_preserved_url_footnote(unit, translated_text)):
             errors.append(f"{unit['id']}: translation is unchanged from source")
         total_han = len(HAN_RE.findall(translated_text))
         bold_han = 0

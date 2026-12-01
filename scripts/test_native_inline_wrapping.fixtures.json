@@ -1,0 +1,30 @@
+[
+  {
+    "source_id": "p0005-u0001",
+    "latex": "\\par {\\sffamily\\bfseries\\upshape 稀疏化与超格。}格稀疏化以及使用子格和超格的思想在格研究中有着丰富的历史 \\textsuperscript{\\normalfont [Rog50, GMSS99, KS99, Kho03, Dad13, DRS14, DK16, Ste16, DADRT23]}。Dadush–Kun 通过随机模条件发展了格稀疏化方法 \\textsuperscript{\\normalfont [DK16]}。同样的随机限制也出现在具有距离保证的 CVP 归约中 \\textsuperscript{\\normalfont [DRS14]}。\\par"
+  },
+  {
+    "source_id": "p0011-u0007",
+    "latex": "\\par {\\sffamily\\bfseries\\upshape 超格链。}格筛法反复组合向量，使其进入更小的球壳。在固定半径算法中，我们则在保持球壳半径固定的同时，转向逐渐更稀疏的格。沿用先前使用超格链的工作 \\textsuperscript{\\normalfont [BGJ14, ADRS15, DK16, ALS21, ACKS25, DEL25]}，我们使用一条具有如下指数的链\\par"
+  },
+  {
+    "source_id": "p0012-u0031",
+    "latex": "\\par 这将对固定差的格表示求和转化为积分。随着平移格移动，球壳始终以原点为中心 \\textsuperscript{\\normalfont [PS09, NV08, MV10, HPS11]}。\\(\\Gamma _{0}\\) 的指数控制了围绕该平均值的波动。\\par"
+  },
+  {
+    "source_id": "p0076-u0002",
+    "latex": "\\par 对于 FinalMerge，每个输入列表合并了 \\(k\\) 个独立生成的列表，期望大小至多为 \\(kq\\operatorname{vol}(H)/\\operatorname{vol}(A)=2^{\\alpha n+o(n)}\\)。同样的体积估计给出\\par"
+  },
+  {
+    "source_id": "p0079-u0013",
+    "latex": "\\par 因此，\\(\\alpha=\\alpha_{\\max}\\) 使时间最小，给出时间指数 \\(0.4385783636\\ldots+o(1)\\) 与空间指数 \\(0.3015591026\\ldots+o(1)\\)。在最小空间端点 \\(\\alpha=\\frac12\\log_2(4/3)\\) 处，\\par"
+  },
+  {
+    "source_id": "p0089-u0021",
+    "latex": "\\par {\\itshape 共有 \\(\\widetilde O(ND_\\Phi^\\vartheta+P)\\) 个候选。对于可重放输入及流式检查，工作内存为 \\(\\widetilde O\\left(N+\\sqrt{P+ND_\\Phi^\\vartheta+1}\\,D_\\Phi+D_\\Phi^{4+o(1)}\\right).\\) }{\\itshape 证明。}记 \\(D = D_{\\Phi}\\) 和 \\(b = b_{\\Phi}\\)。对于独立符号 \\(\\sigma _{j}\\)，置\\par"
+  },
+  {
+    "source_id": "p0094-u0001",
+    "latex": "\\par 半径从根部的 \\(0.909870\\ldots\\widehat\\lambda\\) 递减到稠密端的 \\(0.877772\\ldots\\widehat\\lambda\\)。一个合格向量对以概率 \\(q/(C \\operatorname{vol} (A_{r})).\\) 被接受。叶节点使用式 (6.7) 的采样器，采用 \\(H_{D}\\) 及其以 \\(n^{−1}.\\) 作出的扩张。\\par"
+  }
+]

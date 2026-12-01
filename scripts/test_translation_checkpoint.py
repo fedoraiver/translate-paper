@@ -10,6 +10,18 @@ from translation_checkpoint import atomic_write, checkpoint, validate_text
 
 
 class CheckpointTests(unittest.TestCase):
+    def test_url_only_footnote_is_preserved_exactly_without_filler(self):
+        unit = {"id": "note", "kind": "footnote",
+                "source_text": "1https://example.org/repository",
+                "protected_text": "[[P0001]][[P0002]]",
+                "protected_tokens": {"[[P0001]]": "1", "[[P0002]]": "https://example.org/repository"}}
+        validate_text(unit, unit["protected_text"])
+        with self.assertRaises(ValueError):
+            validate_text(unit, unit["protected_text"] + " extra")
+        unit["source_text"] = "1 Read this repository https://example.org/repository"
+        with self.assertRaises(ValueError):
+            validate_text(unit, unit["protected_text"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

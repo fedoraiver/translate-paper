@@ -35,11 +35,12 @@ def source_contains_glyph(marker: str, source_text: str) -> bool:
 def reviewed_proof_square_count(
     math_review: Path | None, source: Path | None,
 ) -> int:
-    """Count accepted standalone square formulas bound to the actual PDF.
+    """Count reviewed proof squares bound to the actual source PDF.
 
     Malformed, absent, stale, or unresolved evidence grants no allowance. Do not
     infer squares from source OCR (legacy Type3 squares may extract as ``ut``),
-    prose declarations, or formulas that merely contain a square command.
+    prose declarations, or composite formulas without matching reviewed source
+    squares. Standalone square formulas retain their existing acceptance rules.
     """
     if math_review is None or source is None or not source.is_file():
         return 0
@@ -65,6 +66,14 @@ def reviewed_proof_square_count(
             tex = tex[1:-1]
         if tex in {r"\square", r"\Box", r"\mdlgwhtsquare"}:
             count += 1
+        elif entry.get("review_status") == "manually_reviewed":
+            source_squares = str(entry.get("source_text") or "").count("□")
+            tex_squares = len(re.findall(
+                r"\\(?:square|Box|mdlgwhtsquare)(?![A-Za-z])",
+                str(entry.get("tex") or ""),
+            ))
+            if source_squares and source_squares == tex_squares:
+                count += source_squares
     return count
 
 

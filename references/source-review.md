@@ -28,6 +28,12 @@ comparison reveals a systematic notation/extraction error, expand inspection to
 all affected entries/pages. Keep correct reviewed entries unchanged and merge a
 complete set of related source corrections before replaying preparation once.
 
+For a fresh retranslation, use prior source-only review files from known item
+paths as leads. Match the source hash, then check the affected pages and current
+unit IDs before replaying corrections. Exact-edition text can corroborate a
+reading. Where native extraction lacks a Unicode map, use embedded glyph names
+as supporting evidence and confirm the symbol against the rendered source.
+
 For text inspection, select `id`, `page`, `kind`, `source_text`, `protected_text`,
 and the relevant math entry; load `span_runs` or geometry only for the specific
 reconstruction being diagnosed. Do not print the entire manifest or all hundreds
@@ -121,6 +127,16 @@ inside visual envelopes, and possible caption continuations.
 
 Every operation requires a non-empty `reason`.
 
+Restore a visually verified page reading order after all insertions and visual
+grouping. `ids` must be a complete, unique permutation of all that page's unit
+IDs, including suppressed fragments; source content and geometry stay unchanged.
+Only one reordering operation per page is permitted.
+
+```json
+{"op": "reorder_units", "page": 5, "ids": ["left-unit", "right-unit"],
+ "reason": "Verified left-column then right-column reading order."}
+```
+
 Suppress extraction artifacts:
 
 ```json
@@ -149,6 +165,13 @@ Reclassify or restore one existing unit:
 `replace_unit` may also set `page`, `bbox`, `span_runs`, and `section`. When
 changing `source_text`, include reviewed `span_runs` if rich inline mathematics
 must be retained.
+
+Reviewed spans may use `semantic_kind: "math"`, `"prose"`, or
+`"footnote-marker"` to resolve font heuristics without changing PDF font flags.
+For a verified small fraction base or a mathematical accent whose source flags
+misidentify it as an orphan script, add `semantic_role: "math-base"` or
+`"math-accent"`. These roles require protection inside a math fragment; they do
+not exempt uncovered mathematical content or resolve its native TeX.
 
 Preserve a standalone code or pseudocode block with `kind: "code"`,
 `render_mode: "source_clip"`, and `translatable: false`. Keep its exact source

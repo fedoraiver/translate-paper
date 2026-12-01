@@ -217,6 +217,41 @@ class SourceFlowTests(unittest.TestCase):
         self.assertEqual([record["list_id"] for record in records], ["review-list"] * 2)
         self.assertTrue(all(record["flow_reviewed"] for record in records))
 
+    def test_reviewed_paragraph_overrides_wrapped_dash_list_heuristic(self):
+        lines = [
+            "In the basic method this is trivial",
+            "- we simply increment the index and look up the next row.",
+        ]
+        records = [unit(" ".join(lines), [span(text, line=i) for i, text in enumerate(lines)])]
+        source_structure.annotate_source_flow(records)
+        self.assertIn(
+            "flow_ambiguous",
+            {issue["code"] for issue in source_review.structured_source_issues(records)},
+        )
+        source_review.apply_source_review(
+            records,
+            {
+                "reviewed": True,
+                "source_sha256": "source",
+                "operations": [{
+                    "op": "replace_unit",
+                    "id": "u1",
+                    "flow_role": "paragraph",
+                    "reason": "The source dash continues the same sentence, not a list.",
+                }],
+            },
+            "source",
+            [{"page": 1, "width": 600, "height": 800}],
+            prepare_paper.protect_element,
+        )
+        self.assertTrue(records[0]["flow_reviewed"])
+        self.assertEqual(source_review.structured_source_issues(records), [])
+        records[0]["list_id"] = "invalid-paragraph-list"
+        self.assertIn(
+            "flow_ambiguous",
+            {issue["code"] for issue in source_review.structured_source_issues(records)},
+        )
+
     def test_invalid_review_flow_is_rejected_atomically(self):
         original = [unit("Source paragraph.")]
         for fields in (
@@ -310,6 +345,21 @@ class SourceFlowTests(unittest.TestCase):
 
 
 class SourceMathDiagnosticsTests(unittest.TestCase):
+    def test_reviewed_small_fraction_bases_retain_real_script_geometry(self):
+        runs = [span("Use "),
+                span("t", size=7, style="math", semantic_kind="math",
+                     semantic_role="math-base"),
+                span("1", size=7, style="math", semantic_kind="math"),
+                span("/", size=7, style="math", semantic_kind="math"),
+                span("t", size=7, style="math", semantic_kind="math",
+                     semantic_role="math-base"),
+                span("2", size=7, style="math", semantic_kind="math")]
+        self.assertNotIn("orphan_script", self.codes("Use t1/t2", runs))
+        unreviewed = copy.deepcopy(runs)
+        for run in unreviewed:
+            run.pop("semantic_role", None)
+        self.assertIn("orphan_script", self.codes("Use t1/t2", unreviewed))
+
     def codes(self, text, spans):
         record = unit(text, spans)
         prepare_paper.protect_element(record)

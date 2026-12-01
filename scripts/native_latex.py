@@ -349,6 +349,7 @@ def latex_escape_text(value: str) -> str:
         "ω": r"\(\omega\)",
         "Γ": r"\(\Gamma\)",
         "Δ": r"\(\Delta\)",
+        "∆": r"\(\increment\)",
         "Θ": r"\(\Theta\)",
         "Λ": r"\(\Lambda\)",
         "Ξ": r"\(\Xi\)",
@@ -471,7 +472,7 @@ def latex_escape_text(value: str) -> str:
             output.append(r'\ltjalchar"2019\relax{}')
             index += 1
             continue
-        if character == "‣" or "①" <= character <= "⑳" or "\u25a0" <= character <= "\u25ff":
+        if character in "‣∗" or "①" <= character <= "⑳" or "\u25a0" <= character <= "\u25ff":
             output.append(r"\TPTextSymbol{" + character + "}")
             index += 1
             continue
@@ -549,6 +550,104 @@ def rich_text_to_latex(
     math_statuses: Counter[str],
     footnotes_by_id: dict[str, str] | None = None,
     suppress_footnote_markers: bool = False,
+    *,
+    proof_end_provenance: list[dict[str, Any]] | None = None,
+    prose_punctuation_provenance: list[dict[str, Any]] | None = None,
+) -> str:
+    proof_end = _deferred_proof_end(node, reviews)
+    terminal_proof_end = _reviewed_source_terminal_proof_end(node, reviews)
+    if terminal_proof_end and not re.fullmatch(
+        r"\s*[。.](?:\s|\[\[[BIE][A-Za-z0-9_]*_CLOSE\]\])*",
+        str(node.get("text") or "").split(terminal_proof_end["token"], 1)[1],
+    ):
+        terminal_proof_end = {}
+    overrides = {proof_end["token"]: proof_end["math_tex"]} if proof_end else {}
+    rendered = _rich_text_to_latex(
+        node, reviews, math_statuses, footnotes_by_id,
+        suppress_footnote_markers, overrides, prose_punctuation_provenance,
+        terminal_proof_end,
+    )
+    if proof_end:
+        # Emit outside all prose-style scopes, after the complete translation.
+        rendered += r"\(" + proof_end["rendered_suffix_tex"] + r"\)"
+        if proof_end_provenance is not None:
+            proof_end_provenance.append(proof_end)
+    return rendered
+
+
+def _deferred_proof_end(
+    node: dict[str, Any], reviews: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Separate a reviewed source-terminal proof ending from its math atom."""
+    ending = _reviewed_source_terminal_proof_end(node, reviews)
+    if not ending:
+        return {}
+    tail = str(node.get("text") or "").split(ending["token"], 1)[1]
+    plain_tail = CONTROL_TOKEN_RE.sub("", tail).strip()
+    if "[[PAR]]" in tail or not re.search(r"\w", plain_tail):
+        return {}
+    source_suffix = ending["source_suffix_tex"]
+    existing_period = bool(re.search(r"[。.!！?？][\s）)\]】’”\"']*$", plain_tail))
+    return {
+        **ending,
+        "rendered_suffix_tex": source_suffix[1:] if existing_period else source_suffix,
+        "sentence_period": "existing-translation" if existing_period else "deferred-source",
+        "reason": "reviewed-source-terminal-proof-end-after-translated-predicate",
+    }
+
+
+def _reviewed_source_terminal_proof_end(
+    node: dict[str, Any], reviews: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Identify a reviewed top-level sentence period followed by a final QED."""
+    elements = node.get("elements") or [node["element"]]
+    owner = elements[-1]
+    text = str(node.get("text") or "")
+    source_text = str(owner.get("source_text") or "")
+    for token, fragment in dict(owner.get("inline_fragments") or {}).items():
+        review = reviews.get(token, {})
+        fragment_text = str(fragment.get("text") or "")
+        if (fragment.get("kind") != "math"
+                or review.get("review_status") != "manually_reviewed"
+                or review.get("kind") != "inline"
+                or fragment_text.count("□") != 1
+                or not re.search(r"\.\s*□$", fragment_text.rstrip())
+                or _normalize(str(review.get("source_text") or "")) != _normalize(fragment_text)
+                or not _normalize(source_text).endswith(_normalize(fragment_text))
+                or text.count(token) != 1):
+            continue
+        tex, _ = resolve_inline_math(fragment, reviews)
+        # Only a top-level sentence period, spacing and one hollow square may
+        # leave the atom. Braced operators and mathematical square operands stay.
+        ending = re.search(
+            r"(?<!\\)(?P<period>\.)(?P<spacing>(?:\s|~|\\[ ,;:!]|\\(?:quad|qquad)\b)*)"
+            r"(?P<square>\\(?:square|Box|mdlgwhtsquare))(?![A-Za-z])\s*$", tex,
+        )
+        if not ending or len(re.findall(r"\\(?:square|Box|mdlgwhtsquare)\b", tex)) != 1:
+            continue
+        math_tex = tex[:ending.start()]
+        if not math_tex.strip() or not _tex_balanced(math_tex):
+            continue
+        source_suffix = tex[ending.start():]
+        return {
+            "node_id": str(node["id"]), "source_id": str(owner["id"]),
+            "token": token, "source_text": source_text,
+            "source_fragment_text": fragment_text,
+            "reviewed_tex": str(review["tex"]), "native_tex": tex,
+            "math_tex": math_tex, "source_suffix_tex": source_suffix,
+        }
+    return {}
+
+
+def _rich_text_to_latex(
+    node: dict[str, Any],
+    reviews: dict[str, dict[str, Any]],
+    math_statuses: Counter[str],
+    footnotes_by_id: dict[str, str] | None = None,
+    suppress_footnote_markers: bool = False,
+    math_tex_overrides: dict[str, str] | None = None,
+    prose_punctuation_provenance: list[dict[str, Any]] | None = None,
+    terminal_proof_end: dict[str, Any] | None = None,
 ) -> str:
     style_runs = list(node.get("text_style_runs") or [])
     if len(style_runs) > 1:
@@ -561,9 +660,11 @@ def rich_text_to_latex(
                    if index + 1 < len(style_runs) else len(text))
             child = {**node, "text": text[int(run["start"]):end],
                      "text_style_runs": [], "_native_block_style": run["block_style"]}
-            parts.append(rich_text_to_latex(
+            parts.append(_rich_text_to_latex(
                 child, reviews, math_statuses, footnotes_by_id,
-                suppress_footnote_markers,
+                suppress_footnote_markers, math_tex_overrides,
+                prose_punctuation_provenance,
+                terminal_proof_end,
             ))
         return "".join(parts)
     block_style = str(node.get("_native_block_style") or (
@@ -618,6 +719,7 @@ def rich_text_to_latex(
     output: list[str] = []
     cursor = 0
     for match in CONTROL_TOKEN_RE.finditer(text):
+        duplicate_punctuation = None
         output.append(
             prose_to_latex(text[cursor : match.start()])
         )
@@ -630,10 +732,14 @@ def rich_text_to_latex(
             fragment = fragments[token]
             kind = str(fragment.get("kind") or "")
             if kind == "citation":
+                # A superscript is a box. Split only at source separators so
+                # a citation list can wrap while each reference stays intact.
+                pieces = re.findall(r"[^,;]*[,;]\s*|[^,;]+$", str(fragment.get("text") or ""))
                 output.append(
-                    r"\textsuperscript{\normalfont "
-                    + latex_escape_text(str(fragment.get("text") or ""))
-                    + "}"
+                    r"\allowbreak{}".join(
+                        r"\textsuperscript{\normalfont " + latex_escape_text(piece) + "}"
+                        for piece in pieces
+                    )
                 )
             elif kind == "footnote-marker":
                 footnote_id = str(fragment.get("footnote_id") or "")
@@ -665,7 +771,37 @@ def rich_text_to_latex(
             elif kind == "math":
                 tex, status = resolve_inline_math(fragment, reviews)
                 math_statuses[status] += 1
-                output.append(r"\(" + tex + r"\)")
+                tex = (math_tex_overrides or {}).get(token, tex)
+                output.append(r"\TPInlineBreak\(" + tex + r"\)")
+                source_fragment = str(reviews.get(token, {}).get("source_text") or "")
+                following = re.match(r"(?P<space>\s*)(?P<punctuation>[。，.,])", text[match.end():])
+                final_proof_period = (
+                    following and terminal_proof_end and terminal_proof_end["token"] == token
+                    and not (math_tex_overrides or {}).get(token)
+                )
+                if final_proof_period or (following and re.search(r"(?<!\\)[.,]$", tex)
+                        and source_fragment.rstrip().endswith(tex[-1])
+                        and _normalize(source_fragment) == _normalize(str(fragment.get("text") or ""))
+                        and _tex_balanced(tex[:-1])
+                        and not re.search(r"(?:\.\s*){2,}$", source_fragment)
+                        and not re.match(r"\s*\.(?:\s*\.|\d)", text[match.end():])
+                        and not re.search(r"\\(?:dots|ldots|cdots|vdots|ddots)\b", tex)
+                        and following["punctuation"] in {".": ".。", ",": ",，"}[tex[-1]]):
+                    duplicate_punctuation = following
+                    if prose_punctuation_provenance is not None:
+                        prose_punctuation_provenance.append({
+                            "node_id": str(node["id"]), "token": token,
+                            "native_tex": tex, "source_fragment_text": source_fragment,
+                            "omitted_translation_punctuation": following["punctuation"],
+                            **({"source_id": terminal_proof_end["source_id"],
+                                "reviewed_tex": terminal_proof_end["reviewed_tex"]}
+                               if final_proof_period else {}),
+                            "reason": (
+                                "sentence-period-already-in-reviewed-source-terminal-proof-end"
+                                if final_proof_period else
+                                "equivalent-prose-punctuation-already-in-reviewed-native-atom"
+                            ),
+                        })
             else:
                 output.append(latex_escape_text(str(fragment.get("text") or "")))
         else:
@@ -683,6 +819,9 @@ def rich_text_to_latex(
             else:
                 output.append(r"{\itshape " if edge == "OPEN" else "}")
         cursor = match.end()
+        if duplicate_punctuation:
+            output.append(prose_to_latex(duplicate_punctuation["space"]))
+            cursor += duplicate_punctuation.end()
     output.append(
         prose_to_latex(text[cursor:])
     )
@@ -826,7 +965,7 @@ def footnote_body_without_number(node: dict[str, Any]) -> str:
             return text[first.end():].lstrip()
     if number:
         return re.sub(
-            r"^" + re.escape(number) + r"(?=\s|[.)]|$)[.)]?\s*",
+            r"^" + re.escape(number) + r"(?!\d)[.)]?\s*",
             "",
             text,
             count=1,
@@ -993,6 +1132,11 @@ def _document_preamble(profile: Any) -> str:
 \usepackage{{fancyhdr}}
 \usepackage{{ragged2e}}
 \usepackage{{enumitem}}
+\makeatletter
+\let\TPOriginalMakeFnText\@makefntext
+\usepackage[bottom]{{footmisc}}
+\let\@makefntext\TPOriginalMakeFnText
+\makeatother
 \usepackage[hidelinks]{{hyperref}}
 \geometry{{left={profile.margin_left}pt,right={profile.margin_right}pt,top={profile.margin_top}pt,bottom={profile.margin_bottom}pt}}
 \setmainfont{{Latin Modern Roman}}
@@ -1007,6 +1151,15 @@ def _document_preamble(profile: Any) -> str:
 \setlength{{\parindent}}{{{profile.body_text_indent}pt}}
 \setlength{{\parskip}}{{{profile.paragraph_spacing}pt}}
 \setlength{{\emergencystretch}}{{2em}}
+% A wide native atom may start a short line without stretching Chinese prose.
+% The two fills cancel unless this penalized boundary is used for a break.
+\protected\def\TPInlineBreak\(#1\){{%
+  \begingroup\setbox0=\hbox{{\(#1\)}}%
+  \ifdim\wd0>6em\relax
+    \endgroup\nobreak\hfil\penalty1000\hfilneg
+  \else\endgroup\fi
+  \(#1\)%
+}}
 \raggedbottom
 \fancyhf{{}}
 \fancyfoot[C]{{\fontsize{{8pt}}{{10pt}}\selectfont\thepage}}
@@ -1054,6 +1207,8 @@ def _node_to_latex(
     asset_dir: Path,
     profile: Any,
     footnotes_by_id: dict[str, str],
+    proof_end_provenance: list[dict[str, Any]] | None = None,
+    prose_punctuation_provenance: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     if _node_is_display_math(node):
         tex = resolve_display_math(node, reviews)
@@ -1096,6 +1251,8 @@ def _node_to_latex(
         reviews,
         math_statuses,
         footnotes_by_id=footnotes_by_id,
+        proof_end_provenance=proof_end_provenance,
+        prose_punctuation_provenance=prose_punctuation_provenance,
     )
     if role == "heading":
         source_text = str(node.get("element", {}).get("source_text")
@@ -1156,6 +1313,8 @@ def build_body_tex(
     math_statuses: Counter[str] = Counter()
     chunks = [_document_preamble(profile)]
     placement_stubs: list[dict[str, Any]] = []
+    proof_end_provenance: list[dict[str, Any]] = []
+    prose_punctuation_provenance: list[dict[str, Any]] = []
     footnotes_by_id: dict[str, str] = {}
     for node in nodes:
         element = node.get("element", {})
@@ -1168,6 +1327,8 @@ def build_body_tex(
             reviews,
             math_statuses,
             suppress_footnote_markers=True,
+            proof_end_provenance=proof_end_provenance,
+            prose_punctuation_provenance=prose_punctuation_provenance,
         )
     for index, node in enumerate(nodes):
         latex, render_mode = _node_to_latex(
@@ -1178,6 +1339,8 @@ def build_body_tex(
             asset_dir,
             profile,
             footnotes_by_id,
+            proof_end_provenance,
+            prose_punctuation_provenance,
         )
         next_node = nodes[index + 1] if index + 1 < len(nodes) else None
         requested_needspace = float(
@@ -1228,6 +1391,13 @@ def build_body_tex(
             }
         if render_mode == "native-math":
             placement["math_review_id"] = str(node.get("math_review_id") or node["id"])
+        for key, records in (
+            ("deferred_proof_ends", proof_end_provenance),
+            ("deduplicated_prose_punctuation", prose_punctuation_provenance),
+        ):
+            owned_records = [item for item in records if item["node_id"] == str(node["id"])]
+            if owned_records:
+                placement[key] = owned_records
         if node.get("reviewed_continuations"):
             placement["reviewed_continuations"] = node["reviewed_continuations"]
         if node.get("source_flow_role"):
@@ -1380,7 +1550,14 @@ def _place_boundary_segment(
 ) -> dict[str, Any]:
     source_page_number = int(segment["source_page"])
     source_page = source[source_page_number - 1]
-    source_rect = pymupdf.Rect(segment["source_bbox"]) & source_page.rect
+    source_rect = pymupdf.Rect(segment["source_bbox"])
+    bounds = source_page.rect
+    # Rect intersection rounds to MuPDF floats. Keep the crop's precision so
+    # its height and the unrounded target origin agree at the page edge.
+    source_rect = pymupdf.Rect(
+        max(source_rect.x0, bounds.x0), max(source_rect.y0, bounds.y0),
+        min(source_rect.x1, bounds.x1), min(source_rect.y1, bounds.y1),
+    )
     page = (
         output.new_page(
             width=source_page.rect.width, height=source_page.rect.height
@@ -1766,6 +1943,10 @@ def render_native_latex(
                 "inline_statuses": dict(math_statuses),
                 "unresolved": 0,
                 "image_fallbacks": 0,
+                "deferred_proof_ends": [record for item in placement_stubs
+                                        for record in item.get("deferred_proof_ends", [])],
+                "deduplicated_prose_punctuation": [record for item in placement_stubs
+                                                  for record in item.get("deduplicated_prose_punctuation", [])],
                 "display_review_ids": [str(item["math_review_id"]) for item in placement_stubs
                                        if item.get("render_mode") == "native-math"],
                 "display_source_ids": [str(unit_id) for item in placement_stubs
